@@ -490,3 +490,31 @@ What stays a copy: MLX's forms of the group parameters, computed at load (float3
   a view panics.
 - Of 4 planted bugs (kernel arguments, CPU reads or `arg_at` ignoring a view's offset), all 4 fail
   the tests. `arg_at` is caught only by the `mtl` test, since no view goes through it yet.
+
+**On the real model.** The engine comparison's full muse run used a build with the mapped weights.
+The runs are in `research/comparison/runs/`:
+- the full run started 2026-12-20 14:34, binary sha256 `d9e378db…`, built 14:07;
+- since that build, only the load message and the `mtl` unit tests have changed.
+
+It ran with the same server settings as the earlier copying build (`muse_smoke`, `006ab2aa…`): a
+139,264-token context, 2 sessions.
+
+| | Copying (smoke run) | Read in place (full run) |
+|---|---|---|
+| Peak footprint (Activity Monitor's "Memory") | 19.1 GiB | **6.2 GiB** |
+| Load time | 6.6 s | 1.6 s |
+| Decode | 65.5-66.7 ms/token | 15.3-15.5 tok/s (64.5-65.4 ms) |
+
+llama.cpp's footprint on the same benchmark is 5.8 GiB.
+
+What's left of the 6.2 GiB:
+- the two sessions' KV caches, about 3.9 GB;
+- the 1.3 GB of scale tables;
+- the norms and the work buffers.
+
+The same run passed `muse-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
+multi_turn_base tasks.
+
+Not yet repeated on the real model with this build: the logit check against Python
+(`real_muse_matches_python`). The task results say the weights read correctly, but that check is
+exact.
