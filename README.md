@@ -463,8 +463,8 @@ muse-rs used to copy every tensor from the mapped safetensors files into Metal b
 allocated. That made the weights process memory: they counted in the process's footprint (19.1 GiB
 in the llama.cpp comparison, against llama.cpp's 5.8 GiB), and under memory pressure macOS could
 only compress them or swap them out. llama.cpp maps its model file and lets Metal read the mapped
-pages: file-backed pages that macOS drops for free and reads again when needed, and doesn't count
-as the process's own.
+pages: file-backed pages that macOS can drop when they aren't wired and read again when needed, and
+that aren't counted as the process's own.
 
 Now `Checkpoint::buffer` does the same:
 - `Gpu::map` wraps a shard's whole mapping in one Metal buffer without copying
@@ -501,16 +501,36 @@ It ran with the same server settings as the earlier copying build (`muse_smoke`,
 
 | | Copying (smoke run) | Read in place (full run) |
 |---|---|---|
-| Peak footprint (Activity Monitor's "Memory") | 19.1 GiB | **6.2 GiB** |
+| Peak process footprint (Activity Monitor's "Memory"; see below) | 19.1 GiB | 6.2 GiB |
 | Load time | 6.6 s | 1.6 s |
 | Decode | 65.5-66.7 ms/token | 15.3-15.5 tok/s (64.5-65.4 ms) |
 
 llama.cpp's footprint on the same benchmark is 5.8 GiB.
 
-What's left of the 6.2 GiB:
+**What the footprint does and doesn't show.** A process's footprint counts only memory charged to
+that process. With the weights read in place, Metal wires the mapped file pages while it uses them,
+and the system is charged for wired file pages, not the process. The comparison session measured
+this during the full run:
+- `vmmap` showed the 13.9 GB weight mapping as only 0.4 GB resident in the process;
+- the footprint was 5.6 GB.
+
+So the drop from 19.1 to 6.2 GiB is mostly the weights moving from the process's account to the
+system's. While the server runs, they still take about 14 GB of RAM either way.
+
+llama.cpp maps its file too, so 6.2 against 5.8 GiB compares the memory other than the weights. For
+muse-rs that is:
 - the two sessions' KV caches, about 3.9 GB;
 - the 1.3 GB of scale tables;
 - the norms and the work buffers.
+
+What reading in place does buy:
+- no second copy at load (page cache plus an anonymous copy), and a 1.6 s load instead of 6.6 s;
+- weights that macOS can drop and read again from the SSD, instead of swapping them out, once Metal
+  no longer has them wired. When that happens isn't measured;
+- the same accounting as llama.cpp, so per-process numbers compare like for like.
+
+The system-wide figure, the wired + compressed + anonymous memory freed when the server exits, is
+being measured per engine by the comparison. It goes here when it's in.
 
 The same run passed `muse-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
 multi_turn_base tasks.
