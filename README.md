@@ -519,18 +519,50 @@ system's. While the server runs, they still take about 14 GB of RAM either way.
 
 llama.cpp maps its file too, so 6.2 against 5.8 GiB compares the memory other than the weights. For
 muse-rs that is:
-- the two sessions' KV caches, about 3.9 GB;
+- the two sessions' KV caches, reserved for the full context (about 3.9 GB) but resident only as
+  positions get written;
 - the 1.3 GB of scale tables;
 - the norms and the work buffers.
 
 What reading in place does buy:
 - no second copy at load (page cache plus an anonymous copy), and a 1.6 s load instead of 6.6 s;
 - weights that macOS can drop and read again from the SSD, instead of swapping them out, once Metal
-  no longer has them wired. When that happens isn't measured;
+  no longer has them wired: by the measurement below, whenever the server is idle;
 - the same accounting as llama.cpp, so per-process numbers compare like for like.
 
-The system-wide figure, the wired + compressed + anonymous memory freed when the server exits, is
-being measured per engine by the comparison. It goes here when it's in.
+**System-wide.** The comparison also measured what a footprint leaves out. `vm_stat` gives wired +
+compressed + anonymous memory for the whole system; the harness samples it through a run, just
+before the server is stopped, and 5 s after it's gone. The run in `runs/muse_mem/` sent one
+8k-token request to the same binary, with the same settings:
+
+| | GiB |
+|---|---|
+| Freed when the idle server exited | 3.59 (25.21 → 21.62) |
+| Process footprint just before (`vmmap`) | 3.5 |
+| Peak during the request, above the level before start | 15.6 (23.39 → 38.95) |
+| The weights (14.36 GB of safetensors) | 13.4 |
+
+What it shows:
+- **Idle, the weights aren't wired.** Exiting freed what the footprint shows and no more. The weight
+  pages stayed in the file cache after the process was gone, so no measure taken at exit sees them,
+  and between requests macOS can drop them like any file cache.
+- **While the GPU works, they are.** During the request, system-wide use rose by about the weights
+  plus the footprint (17.3 GiB above the level after exit), while the footprint stayed under
+  3.8 GiB. That points to Metal wiring the weight pages while the GPU reads them and releasing them
+  when it's idle.
+- **The KV cache fills as it's used.** After one 8k request the process's Metal buffers held
+  3.1 GiB; over the full benchmark the footprint peaked at 6.2 GiB. So 3.59 GiB is the memory at
+  that moment, not the KV reservation.
+- Serving, muse-rs uses the 13.4 GiB of weights plus 3.6-6.2 GiB of everything else, depending on
+  how much KV cache the sessions have written: about 17-20 GiB.
+
+These are differences of system-wide counters, so other processes move them too: the level after
+exit was 1.8 GiB below the level before start. Over the 5 s around exit the noise looks small,
+since the drop matches the footprint to 0.1 GiB.
+
+llama.cpp maps its file too, so its figure also needs its file added (14.6 GiB of Q4_K GGUF).
+ollama loads without mapping, so its figure includes the weights. The comparison's write-up gives
+both parts for each engine.
 
 The same run passed `muse-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
 multi_turn_base tasks.
