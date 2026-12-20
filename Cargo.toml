@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/mtl", "crates/muse", "crates/chat", "crates/server", "crates/bench"]
+
+[workspace.package]
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+anyhow = "1"
+
+[profile.release]
+debug = 1
+
+[profile.test]
+opt-level = 2

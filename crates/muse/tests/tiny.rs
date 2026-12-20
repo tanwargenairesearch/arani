@@ -1,0 +1,183 @@
+//! The tiny random Muse in Meta's INT4 layout (tests/fixtures/tiny_int4, written by
+//! scripts/make_tiny_fixture.py) against what the Python engine computed on it in float32.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use muse::checkpoint::Checkpoint;
+use muse::{argmax, Cache, KvType, Matmul, Muse};
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny_int4")
+}
+
+fn reference() -> (Vec<u32>, Vec<f32>, Vec<u32>) {
+    let ck = Checkpoint::open_file(&fixture().join("reference.safetensors")).unwrap();
+    let ints = |n: &str| ck.ints(n).unwrap().iter().map(|&x| x as u32).collect();
+    (ints("prompt"), ck.f32s("logits").unwrap(), ints("greedy"))
+}
+
+fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+    let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    diff / b.iter().map(|x| x.abs()).fold(0.0, f32::max)
+}
+
+fn model() -> Muse {
+    Muse::load(Arc::new(mtl::Gpu::new().unwrap()), &fixture()).unwrap()
+}
+
+#[test]
+fn config_matches_the_python_engine() {
+    let m = model();
+    let c = &m.cfg;
+    assert_eq!((c.num_layers, c.hidden_size, c.head_dim, c.num_heads, c.num_kv_heads), (8, 256, 64, 4, 2));
+    assert_eq!(c.global.iter().enumerate().filter(|(_, &g)| g).map(|(i, _)| i).collect::<Vec<_>>(), vec![3, 7]);
+    assert_eq!((c.sliding_window, c.quant_group), (8, 256));
+}
+
+#[test]
+fn prompt_logits_match_python_in_one_forward() {
+    let m = model();
+    let (prompt, want, _) = reference();
+    let mut cache = m.new_cache(64, KvType::F32);
+    let got = m.forward(&prompt, &mut cache, true).unwrap();
+    let e = rel_err(&got, &want);
+    assert!(e < 1e-4, "relative error {e}");
+}
+
+#[test]
+fn token_by_token_equals_one_forward() {
+    let m = model();
+    let (prompt, want, _) = reference();
+    let mut cache = m.new_cache(64, KvType::F32);
+    let v = m.cfg.vocab_size;
+    for (i, &id) in prompt.iter().enumerate() {
+        let got = m.forward(&[id], &mut cache, false).unwrap();
+        let e = rel_err(&got, &want[i * v..(i + 1) * v]);
+        assert!(e < 1e-4, "position {i}: relative error {e}");
+    }
+}
+
+#[test]
+fn greedy_tokens_match_python() {
+    let m = model();
+    let (prompt, _, greedy) = reference();
+    let mut cache = m.new_cache(64, KvType::F32);
+    m.forward(&prompt[..10], &mut cache, false).unwrap(); // prefill in two chunks
+    let mut next = argmax(&m.forward(&prompt[10..], &mut cache, false).unwrap());
+    let mut out = vec![next];
+    while out.len() < greedy.len() {
+        next = argmax(&m.forward(&[next], &mut cache, false).unwrap());
+        out.push(next);
+    }
+    assert_eq!(out, greedy);
+}
+
+/// Chunks of 4 make the sliding-window layers' rings 8 + 4 = 12 slots, so a 24-token prompt wraps
+/// them twice.
+fn small_rings() -> Muse {
+    let mut m = model();
+    m.chunk = 4;
+    m
+}
+
+#[test]
+fn rings_wrap_around() {
+    let m = small_rings();
+    let (prompt, want, _) = reference();
+    let mut cache = m.new_cache(64, KvType::F32);
+    let e = rel_err(&m.forward(&prompt, &mut cache, true).unwrap(), &want);
+    assert!(e < 1e-4, "relative error {e}");
+    let local = cache.bytes() - 2 * 2 * 64 * 2 * 64 * 4; // two global layers hold 64 positions
+    assert_eq!(local, 6 * 2 * 12 * 2 * 64 * 4, "six local layers hold 12 positions each");
+}
+
+#[test]
+fn bf16_kv_is_close() {
+    let m = model();
+    let (prompt, want, _) = reference();
+    let mut cache = m.new_cache(64, KvType::BF16);
+    let e = rel_err(&m.forward(&prompt, &mut cache, true).unwrap(), &want);
+    // stored (rounding to bf16 changes the logits), and sane: the tiny model's large random weights
+    // amplify rounding (Python's 4-bit KV moves its logits 25%)
+    assert!(e > 1e-6 && e < 0.1, "relative error {e}");
+}
+
+fn fresh(m: &Muse, ids: &[u32]) -> Vec<f32> {
+    let mut c = m.new_cache(64, KvType::F32);
+    m.forward(ids, &mut c, false).unwrap()
+}
+
+fn extend(prompt: &[u32], n: usize, extra: &[u32]) -> Vec<u32> {
+    prompt[..n].iter().chain(extra).copied().collect()
+}
+
+#[test]
+fn prefill_reuses_the_longest_prefix_the_rings_allow() {
+    let m = small_rings();
+    let (prompt, want, _) = reference();
+    let v = m.cfg.vocab_size;
+    let check = |cache: &mut Cache, ids: &[u32], reused: usize, want: &[f32]| {
+        let (logits, r) = m.prefill(cache, ids).unwrap();
+        assert_eq!(r, reused, "reused tokens for {} ids", ids.len());
+        let e = rel_err(&logits, want);
+        assert!(e < 1e-4, "relative error {e}");
+        assert_eq!(cache.tokens, ids);
+    };
+    let mut cache = m.new_cache(64, KvType::F32);
+    check(&mut cache, &prompt[..20], 0, &want[19 * v..20 * v]);
+    check(&mut cache, &prompt, 20, &want[23 * v..]); // extends: reuse all 20
+    check(&mut cache, &prompt, 23, &want[23 * v..]); // the same prompt: the last token runs again
+    let side = extend(&prompt, 22, &[5, 6]); // rewind 2: the rings still hold positions 12 .. 23
+    check(&mut cache, &side, 22, &fresh(&m, &side));
+    let deep = extend(&prompt, 9, &[7, 8, 9]); // rewind to 9 needs positions 2 .. 8: gone
+    check(&mut cache, &deep, 0, &fresh(&m, &deep));
+}
+
+#[test]
+fn a_snapshot_starts_another_cache() {
+    let mut m = small_rings();
+    // our kernels compute a token the same whatever the chunk, so restored = computed exactly
+    m.matmul = Matmul::Ours;
+    let (prompt, want, _) = reference();
+    let v = m.cfg.vocab_size;
+    let mut a = m.new_cache(64, KvType::BF16);
+    m.prefill(&mut a, &prompt[..17]).unwrap(); // past the rings' 12 slots
+    let snap = a.snapshot();
+    m.prefill(&mut a, &extend(&prompt, 17, &[3, 4, 5, 6])).unwrap(); // a moves on
+    let mut b = m.new_cache(64, KvType::BF16);
+    b.restore(&snap).unwrap();
+    let (logits, reused) = m.prefill(&mut b, &prompt).unwrap();
+    assert_eq!(reused, 17);
+    let mut fresh = m.new_cache(64, KvType::BF16);
+    let (direct, _) = m.prefill(&mut fresh, &prompt).unwrap();
+    assert_eq!(logits, direct, "restored = computed, bit for bit");
+    assert!(rel_err(&logits, &want[23 * v..]) < 0.1);
+    assert!(m.new_cache(32, KvType::BF16).restore(&snap).is_err());
+}
+
+#[test]
+fn a_deep_rewind_goes_back_to_the_checkpoint() {
+    let m = small_rings(); // rings of 12 = window 8 + chunk 4
+    let (prompt, _, _) = reference();
+    let mut cache = m.new_cache(64, KvType::BF16);
+    m.prefill(&mut cache, &prompt[..20]).unwrap();
+    let (logits, _) = m.prefill(&mut cache, &prompt).unwrap(); // checkpoint at 20
+    let mut next = argmax(&logits);
+    for _ in 0..10 {
+        next = argmax(&m.forward(&[next], &mut cache, false).unwrap()); // 34 tokens: 22 is out of the rings
+    }
+    let branch = extend(&prompt, 22, &[5, 6]);
+    let (logits, reused) = m.prefill(&mut cache, &branch).unwrap();
+    assert_eq!(reused, 20, "back to the checkpoint, not to 0");
+    let mut c = m.new_cache(64, KvType::BF16);
+    let want = m.forward(&branch, &mut c, false).unwrap();
+    let e = rel_err(&logits, &want);
+    assert!(e < 1e-5, "relative error {e}");
+    // a branch before the checkpoint starts over
+    let early = extend(&prompt, 15, &[9]);
+    for _ in 0..12 {
+        m.forward(&[1], &mut cache, false).unwrap();
+    }
+    assert_eq!(m.prefill(&mut cache, &early).unwrap().1, 0);
+}

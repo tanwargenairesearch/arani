@@ -1,0 +1,12 @@
+[package]
+name = "chat"
+version = "0.1.0"
+edition.workspace = true
+description = "Muse's chat format in Rust: tokenizer, Meta's Jinja chat template, message and tool-call parsing"
+
+[dependencies]
+anyhow.workspace = true
+serde_json = { version = "1", features = ["preserve_order"] }
+tokenizers = "1"
+minijinja = { version = "3", features = ["serde", "json", "preserve_order", "loop_controls", "unicode"] }
+minijinja-contrib = { version = "3", features = ["pycompat"] }

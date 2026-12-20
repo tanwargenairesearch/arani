@@ -1,0 +1,777 @@
+//! The Muse Glimmer 1.5 text decoder, one forward pass encoded into one Metal command buffer.
+//!
+//! Per layer (the Python engine's tinyengine/muse/model.py):
+//!     x += norm(attention(centered_norm(x)))      q/k: weightless RMS norm, q * qk_scale, RoPE on local
+//!     x += norm(mlp(centered_norm(x)))             layers; output gated by sigmoid(gate_proj(x))
+//! logits = softcap * tanh(lm_head(norm(x)) * output_multiplier / softcap)
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use mtl::{f16, Arg, Batch, Buffer, Gpu, Pipeline};
+
+use crate::attention::Attention;
+use crate::checkpoint::Checkpoint;
+use crate::config::Config;
+
+pub const SRC: &str = include_str!("kernels.metal");
+const NORM_THREADS: usize = 256;
+const QMV_ROWS: usize = 4; // R: rows per SIMD group
+const QMV_SIMD_GROUPS: usize = 4; // NSG
+const QMV_TOKENS: usize = 8; // TB: tokens per weight read, when a forward has more than one
+/// qmm's tiles: SGM x SGN SIMD groups of FM x FN 8x8 fragments: 32 tokens x 64 rows
+pub const QMM: [(&str, usize); 4] = [("SGM", 2), ("SGN", 2), ("FM", 2), ("FN", 4)];
+/// forwards of at least this many tokens use qmm
+pub const QMM_MIN_TOKENS: usize = 16;
+
+/// What a prefill's matmuls (MLX's 32-row tiles, past 16 tokens) take and give: float32, or
+/// activations, scales and biases rounded to half precision. Half is 14% more matmul throughput on
+/// an M4 Pro and moves the logits about as much as a bf16 KV cache does (README, "Prefill");
+/// bfloat16 was as fast and 7x further off. Everything else, decode and speculative verify
+/// included, stays float32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefill {
+    F32,
+    F16,
+}
+
+/// Whose 4-bit matmul kernels run the projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Matmul {
+    /// ours: qmv, qmv with TB tokens per weight read, qmm
+    Ours,
+    /// MLX's (vendored) matrix-vector kernel for 1-4 tokens and 32-row tiles from 17, and the
+    /// Python engine's small-batch kernels (A9, smallbatch.rs) for 5-16
+    Mlx,
+}
+
+/// The defines every pipeline of kernels.metal is compiled with (each pipeline compiles the
+/// whole file); a pipeline overrides some.
+pub fn kernel_defines(head_dim: usize) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = vec![
+        ("D", head_dim.to_string()),
+        ("R", QMV_ROWS.to_string()),
+        ("NSG", QMV_SIMD_GROUPS.to_string()),
+        ("TB", "1".into()),
+        ("MODE", "0".into()),
+        ("RESID", "0".into()),
+        ("KVT", "float".into()),
+        ("EMBED_NORM", "1".into()),
+        ("QKW", "0".into()),
+        ("T16", "half".into()),
+    ];
+    v.extend(QMM.iter().map(|&(k, n)| (k, n.to_string())));
+    v
+}
+/// Longest forward pass; longer prompts run in chunks. Sliding-window layers keep window + this.
+pub const CHUNK: usize = 512;
+
+/// How the KV cache stores keys and values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvType {
+    F32,
+    BF16,
+}
+
+impl KvType {
+    pub fn size(self) -> usize {
+        match self {
+            KvType::F32 => 4,
+            KvType::BF16 => 2,
+        }
+    }
+    fn index(self) -> usize {
+        self as usize
+    }
+    pub fn msl(self) -> &'static str {
+        match self {
+            KvType::F32 => "float",
+            KvType::BF16 => "bfloat",
+        }
+    }
+}
+
+/// A linear layer [n out, k in] in Meta's packed INT4 format, as stored.
+pub struct Q4 {
+    pub(crate) codes: Buffer<u8>,
+    pub(crate) scales: Buffer<f16>,
+    pub(crate) offsets: Buffer<f16>,
+    /// MLX's form of the group parameters: float32 scale and bias = offset * scale
+    mlx_scales: Buffer<f32>,
+    mlx_biases: Buffer<f32>,
+    /// the same rounded to half, for half-precision prefill
+    mlx16: (Buffer<u16>, Buffer<u16>),
+    pub n: usize,
+    pub k: usize,
+}
+
+impl Q4 {
+    pub(crate) fn load(gpu: &Gpu, ck: &Checkpoint, stem: &str, group: usize) -> Result<Self> {
+        let packed = ck.get(&format!("{stem}.weight_packed"))?;
+        let scale = ck.get(&format!("{stem}.weight_scale"))?;
+        let offset = ck.get(&format!("{stem}.weight_offset"))?;
+        let (n, k) = (packed.shape[0], packed.shape[1] * 2);
+        if packed.dtype != "U8" || scale.dtype != "F16" || offset.dtype != "F16" || scale.shape != [n, k / group]
+            || offset.shape != scale.shape || k % group != 0
+        {
+            bail!("{stem}: unexpected packed layout {:?} {:?}", packed.shape, scale.shape);
+        }
+        // the checkpoint's own tensors are read in place (views of the mapped file); MLX's forms of
+        // the group parameters are computed, so they are copies
+        let (scales, offsets) = (ck.buffer::<f16>(gpu, &format!("{stem}.weight_scale"))?, ck.buffer::<f16>(gpu, &format!("{stem}.weight_offset"))?);
+        let (ms, mb) = crate::mlx::scales_and_biases(scales.as_slice(), offsets.as_slice());
+        Ok(Self {
+            codes: ck.buffer(gpu, &format!("{stem}.weight_packed"))?,
+            scales,
+            offsets,
+            mlx16: (
+                gpu.buffer(&ms.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<_>>()),
+                gpu.buffer(&mb.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<_>>()),
+            ),
+            mlx_scales: gpu.buffer(&ms),
+            mlx_biases: gpu.buffer(&mb),
+            n,
+            k,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.codes.bytes() + self.scales.bytes() + self.offsets.bytes()
+    }
+
+    /// Of bytes(), what is read in place from the mapped checkpoint rather than copied.
+    pub fn mapped_bytes(&self) -> usize {
+        [self.codes.is_mapped().then(|| self.codes.bytes()), self.scales.is_mapped().then(|| self.scales.bytes()),
+         self.offsets.is_mapped().then(|| self.offsets.bytes())].iter().flatten().sum()
+    }
+
+    /// The group parameters in MLX's forms, computed at load (copies): float32 and half.
+    pub fn derived_bytes(&self) -> usize {
+        self.mlx_scales.bytes() + self.mlx_biases.bytes() + self.mlx16.0.bytes() + self.mlx16.1.bytes()
+    }
+}
+
+struct Layer {
+    q: Q4,
+    k: Q4,
+    v: Q4,
+    gate: Q4,
+    o: Q4,
+    mlp_gate: Q4,
+    up: Q4,
+    down: Q4,
+    input_norm: Buffer<f32>,
+    post_attn_norm: Buffer<f32>,
+    pre_ff_norm: Buffer<f32>,
+    post_ff_norm: Buffer<f32>,
+    window: Option<usize>,
+    theta: f32,
+}
+
+struct Kernels {
+    embed: Pipeline,
+    norm_plain: Pipeline,
+    norm_centered: Pipeline,
+    norm_centered_add: Pipeline,
+    norm_scaled: Pipeline,
+    qmv: Pipeline,
+    qmv_batch: Pipeline,
+    qmm: Pipeline,
+    mlx: crate::mlx::MlxMatmul,
+    small: crate::smallbatch::SmallBatch,
+    to16: Pipeline,
+    from16: Pipeline,
+    qk: Pipeline,
+    kv_store: [Pipeline; 2], // by KvType
+    gate_mul: Pipeline,
+    swiglu: Pipeline,
+    softcap: Pipeline,
+    copy_cols: Pipeline,
+}
+
+impl Kernels {
+    fn new(gpu: &Gpu, cfg: &Config) -> Result<Self> {
+        let p = |f: &str, extra: &[(&'static str, String)]| -> Result<Pipeline> {
+            let mut v = kernel_defines(cfg.head_dim);
+            for (k, val) in extra {
+                v.retain(|(name, _)| name != k);
+                v.push((*k, val.clone()));
+            }
+            gpu.pipeline(SRC, f, &v)
+        };
+        Ok(Self {
+            embed: p("embed", &[])?,
+            norm_plain: p("rms_norm", &[])?,
+            norm_centered: p("rms_norm", &[("MODE", "1".into())])?,
+            norm_centered_add: p("rms_norm", &[("MODE", "1".into()), ("RESID", "1".into())])?,
+            norm_scaled: p("rms_norm", &[("MODE", "2".into())])?,
+            qmv: p("qmv", &[])?,
+            qmv_batch: p("qmv", &[("TB", QMV_TOKENS.to_string())])?,
+            qmm: p("qmm", &[])?,
+            mlx: crate::mlx::MlxMatmul::new(gpu)?,
+            small: crate::smallbatch::SmallBatch::new(gpu, cfg.quant_group)?,
+            to16: p("to16", &[])?,
+            from16: p("from16", &[])?,
+            qk: p("qk_norm_rope", &[])?,
+            kv_store: [p("kv_store", &[("KVT", KvType::F32.msl().into())])?, p("kv_store", &[("KVT", KvType::BF16.msl().into())])?],
+            gate_mul: p("gate_mul", &[])?,
+            swiglu: p("swiglu", &[])?,
+            softcap: p("softcap", &[])?,
+            copy_cols: p("copy_cols", &[])?,
+        })
+    }
+}
+
+/// One sequence's K/V in every layer. Position p lives in slot p % ring[layer]: global layers have a
+/// slot per position, sliding-window layers window + CHUNK slots, so their memory stays fixed.
+pub struct Cache {
+    k: Vec<Buffer<u8>>,
+    v: Vec<Buffer<u8>>,
+    ring: Vec<usize>,
+    pub kv: KvType,
+    pub max_len: usize,
+    /// the tokens at positions 0 .. len whose K/V the cache holds
+    pub tokens: Vec<u32>,
+    /// the sliding-window rings as they were at a position (see Muse::prefill)
+    checkpoint: Option<RingCheckpoint>,
+}
+
+/// Copies of the sliding-window layers' rings at position `pos`. With the global layers' rows
+/// 0 .. pos, which are never overwritten while the cache stays at or past pos, they are the cache's
+/// whole state at pos.
+struct RingCheckpoint {
+    pos: usize,
+    k: Vec<Vec<u8>>, // per sliding-window layer, in layer order
+    v: Vec<Vec<u8>>,
+}
+
+impl Cache {
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+    pub fn bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(|b| b.bytes()).sum()
+    }
+    fn min_ring(&self) -> usize {
+        self.ring.iter().copied().min().unwrap_or(0)
+    }
+
+    fn local(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.ring.len()).filter(|&i| self.ring[i] < self.max_len)
+    }
+
+    fn take_checkpoint(&mut self) {
+        let k = self.local().map(|i| self.k[i].as_slice().to_vec()).collect();
+        let v = self.local().map(|i| self.v[i].as_slice().to_vec()).collect();
+        self.checkpoint = Some(RingCheckpoint { pos: self.len(), k, v });
+    }
+
+    fn restore_checkpoint(&mut self, cp: &RingCheckpoint) {
+        let layers: Vec<usize> = self.local().collect();
+        for (j, &i) in layers.iter().enumerate() {
+            self.k[i].as_mut_slice().copy_from_slice(&cp.k[j]);
+            self.v[i].as_mut_slice().copy_from_slice(&cp.v[j]);
+        }
+        self.tokens.truncate(cp.pos);
+    }
+
+    /// A copy of this cache as it is now, to start other caches from (`restore`). Global layers
+    /// copy their positions so far, sliding-window layers their whole ring.
+    pub fn snapshot(&self) -> Snapshot {
+        let n = self.len();
+        let copy = |bufs: &[Buffer<u8>]| -> Vec<Vec<u8>> {
+            bufs.iter()
+                .zip(&self.ring)
+                .map(|(b, &ring)| {
+                    let row = b.as_slice().len() / ring;
+                    b.as_slice()[..row * if ring >= self.max_len { n } else { ring }].to_vec()
+                })
+                .collect()
+        };
+        Snapshot { tokens: self.tokens.clone(), k: copy(&self.k), v: copy(&self.v), kv: self.kv, ring: self.ring.clone() }
+    }
+
+    /// Forgets positions n .. (a speculative step's rejected drafts). Their slots are rewritten before
+    /// anything reads them, as long as at most CHUNK positions past n were written.
+    pub fn truncate(&mut self, n: usize) {
+        self.tokens.truncate(n);
+        if self.checkpoint.as_ref().is_some_and(|cp| cp.pos > n) {
+            self.checkpoint = None;
+        }
+    }
+
+    /// Puts a snapshot's state in this cache (of the same shape).
+    pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        if snap.kv != self.kv || snap.ring != self.ring {
+            bail!("the snapshot is of a cache with another shape");
+        }
+        for (dst, src) in self.k.iter_mut().zip(&snap.k).chain(self.v.iter_mut().zip(&snap.v)) {
+            dst.as_mut_slice()[..src.len()].copy_from_slice(src);
+        }
+        self.tokens = snap.tokens.clone();
+        self.checkpoint = None;
+        Ok(())
+    }
+}
+
+/// A cache's state at some length, held in CPU memory (see Cache::snapshot).
+pub struct Snapshot {
+    pub tokens: Vec<u32>,
+    k: Vec<Vec<u8>>,
+    v: Vec<Vec<u8>>,
+    kv: KvType,
+    ring: Vec<usize>,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> usize {
+        self.k.iter().chain(&self.v).map(Vec::len).sum()
+    }
+}
+
+pub struct Muse {
+    pub cfg: Config,
+    /// whose matmul kernels run the projections (default: MLX's)
+    pub matmul: Matmul,
+    /// with Matmul::Ours: prefill with qmm (tiles and matrix units) rather than qmv
+    pub use_qmm: bool,
+    /// with Matmul::Mlx: the precision of prefill matmuls (default F32)
+    pub prefill: Prefill,
+    /// the 16-bit prefill matmuls' input and output, grown as needed
+    scratch16: std::sync::Mutex<(Buffer<u16>, Buffer<u16>)>,
+    /// GPU seconds of all forwards so far (f64 bits), to tell GPU time from CPU overhead
+    gpu_seconds: std::sync::atomic::AtomicU64,
+    /// profiling: with Some, a forward runs each kind of kernel in a command buffer of its own and
+    /// adds the GPU seconds and dispatches per kind here (examples/profile.rs, examples/decode.rs)
+    pub profile: Option<std::sync::Mutex<Vec<(&'static str, f64, usize)>>>,
+    pub attn: Attention,
+    /// longest forward pass (default CHUNK); sliding-window layers keep window + chunk slots
+    pub chunk: usize,
+    pub(crate) gpu: Arc<Gpu>,
+    kn: Kernels,
+    pub(crate) embed: Q4,
+    layers: Vec<Layer>,
+    norm: Buffer<f32>,
+    pub(crate) lm_head: Q4,
+}
+
+/// Something that reads Muse's hidden states while a forward runs: the DFlash drafter's context
+/// (drafter.rs). Per chunk, Muse copies the outputs of `layers()` side by side into `buffer()`
+/// rows, lets the tap encode its own work on them into the chunk's command buffer, and reports
+/// when the chunk ran.
+pub trait Tap {
+    fn layers(&self) -> &[usize];
+    /// at least CHUNK x layers().len() x hidden floats
+    fn buffer(&self) -> &Buffer<f32>;
+    /// whether it reads the chunk of t tokens at positions pos0 ..
+    fn wants(&self, pos0: usize, t: usize) -> bool;
+    fn encode(&mut self, muse: &Muse, b: &mut Batch, pos0: usize, t: usize);
+    /// the chunk `ids` at pos0 .. ran; `read`: wants() said yes
+    fn ran(&mut self, pos0: usize, ids: &[u32], read: bool);
+    /// the cache now holds `prefix` and the next forward continues it (Muse::prefill_tap)
+    fn rewind(&mut self, prefix: &[u32]);
+}
+
+/// One forward's activations, for T tokens.
+struct Scratch {
+    ids: Buffer<i32>,
+    x: Buffer<f32>,
+    h: Buffer<f32>,
+    q: Buffer<f32>,
+    k: Buffer<f32>,
+    v: Buffer<f32>,
+    g: Buffer<f32>,
+    o: Buffer<f32>,
+    a: Buffer<f32>,
+    m1: Buffer<f32>,
+    m2: Buffer<f32>,
+    logits: Buffer<f32>,
+}
+
+impl Muse {
+    pub fn load(gpu: Arc<Gpu>, dir: &Path) -> Result<Self> {
+        let cfg = Config::from_dir(dir)?;
+        if cfg.quant_group != crate::mlx::GROUP {
+            bail!("the MLX kernels are built for groups of {}, the checkpoint has {}", crate::mlx::GROUP, cfg.quant_group);
+        }
+        let ck = Checkpoint::open(dir)?;
+        let g = cfg.quant_group;
+        let q4 = |stem: &str| Q4::load(&gpu, &ck, stem, g);
+        let f = |name: &str| -> Result<Buffer<f32>> { Ok(gpu.buffer(&ck.f32s(name)?)) };
+        let mut layers = Vec::with_capacity(cfg.num_layers);
+        for i in 0..cfg.num_layers {
+            let p = format!("model.layers.{i}");
+            layers.push(Layer {
+                q: q4(&format!("{p}.self_attn.q_proj"))?,
+                k: q4(&format!("{p}.self_attn.k_proj"))?,
+                v: q4(&format!("{p}.self_attn.v_proj"))?,
+                gate: q4(&format!("{p}.self_attn.gate_proj"))?,
+                o: q4(&format!("{p}.self_attn.o_proj"))?,
+                mlp_gate: q4(&format!("{p}.mlp.gate_proj"))?,
+                up: q4(&format!("{p}.mlp.up_proj"))?,
+                down: q4(&format!("{p}.mlp.down_proj"))?,
+                input_norm: f(&format!("{p}.input_layernorm.weight"))?,
+                post_attn_norm: f(&format!("{p}.post_attention_layernorm.weight"))?,
+                pre_ff_norm: f(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                post_ff_norm: f(&format!("{p}.post_feedforward_layernorm.weight"))?,
+                window: (!cfg.global[i]).then_some(cfg.sliding_window),
+                theta: cfg.rope_theta[i],
+            });
+        }
+        let kn = Kernels::new(&gpu, &cfg)?;
+        let attn = Attention::new(&gpu, cfg.num_heads, cfg.num_kv_heads, cfg.head_dim)?;
+        Ok(Self {
+            embed: q4("model.embed_tokens")?,
+            lm_head: q4("lm_head")?,
+            norm: f("model.norm.weight")?,
+            layers,
+            kn,
+            cfg,
+            chunk: CHUNK,
+            attn,
+            matmul: Matmul::Mlx,
+            use_qmm: true,
+            prefill: Prefill::F32,
+            scratch16: std::sync::Mutex::new((gpu.zeros(0), gpu.zeros(0))),
+            gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
+            profile: None,
+            gpu,
+        })
+    }
+
+    /// GPU seconds spent in forwards so far.
+    pub fn gpu_seconds(&self) -> f64 {
+        f64::from_bits(self.gpu_seconds.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn weight_bytes(&self) -> usize {
+        self.q4s().map(Q4::bytes).sum()
+    }
+
+    /// Of weight_bytes(), what is read in place from the mapped checkpoint rather than copied.
+    pub fn mapped_bytes(&self) -> usize {
+        self.q4s().map(Q4::mapped_bytes).sum()
+    }
+
+    /// The group parameters in MLX's forms, computed at load: process memory on top of the weights.
+    pub fn derived_bytes(&self) -> usize {
+        self.q4s().map(Q4::derived_bytes).sum()
+    }
+
+    fn q4s(&self) -> impl Iterator<Item = &Q4> {
+        self.layers
+            .iter()
+            .flat_map(|l| [&l.q, &l.k, &l.v, &l.gate, &l.o, &l.mlp_gate, &l.up, &l.down])
+            .chain([&self.embed, &self.lm_head])
+    }
+
+    pub fn new_cache(&self, max_len: usize, kv: KvType) -> Cache {
+        let row = self.cfg.num_kv_heads * self.cfg.head_dim * kv.size();
+        let ring: Vec<usize> = self
+            .layers
+            .iter()
+            .map(|l| l.window.map_or(max_len, |w| (w + self.chunk).min(max_len)))
+            .collect();
+        Cache {
+            k: ring.iter().map(|&r| self.gpu.zeros(r * row)).collect(),
+            v: ring.iter().map(|&r| self.gpu.zeros(r * row)).collect(),
+            ring,
+            kv,
+            max_len,
+            tokens: vec![],
+            checkpoint: None,
+        }
+    }
+
+    /// Make the cache hold a prefix of `ids`, as long as it can reuse, run the rest, and return the
+    /// last token's logits and the number of tokens reused.
+    ///
+    /// A sliding-window layer can rewind only while its ring still holds the window before the
+    /// rewind point. Past that, the cache goes back to its checkpoint if that is at or before the
+    /// rewind point (and recomputes from there), else it starts over. The checkpoint is taken here,
+    /// where each prefill starts running tokens: the point where a prompt left the previous one. So
+    /// prompts that branch from the same point (questions after one long transcript, say) rewind
+    /// to it whatever was generated in between.
+    pub fn prefill(&self, cache: &mut Cache, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        self.prefill_tap(cache, ids, None)
+    }
+
+    /// prefill, with a tap reading the hidden states of the tokens it runs.
+    pub fn prefill_tap(&self, cache: &mut Cache, ids: &[u32], mut tap: Option<&mut dyn Tap>) -> Result<(Vec<f32>, usize)> {
+        if ids.is_empty() {
+            bail!("an empty prompt");
+        }
+        let common = cache.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let mut keep = common.min(ids.len() - 1); // at least one token runs, for its logits
+        let oldest = cache.len().saturating_sub(cache.min_ring()); // oldest position still in every ring
+        if (keep + 1).saturating_sub(self.cfg.sliding_window) < oldest {
+            match cache.checkpoint.take() {
+                Some(cp) if cp.pos <= keep => {
+                    cache.restore_checkpoint(&cp);
+                    keep = cp.pos;
+                    cache.checkpoint = Some(cp);
+                }
+                _ => keep = 0,
+            }
+        }
+        if cache.checkpoint.as_ref().is_some_and(|cp| cp.pos > keep) {
+            cache.checkpoint = None; // positions before it are about to be overwritten
+        }
+        cache.tokens.truncate(keep);
+        let worth = keep > 0 && cache.local().next().is_some();
+        if worth && cache.checkpoint.as_ref().is_none_or(|cp| cp.pos != keep) {
+            cache.take_checkpoint();
+        }
+        if let Some(t) = tap.as_deref_mut() {
+            t.rewind(&cache.tokens);
+        }
+        Ok((self.forward_tap(&ids[keep..], cache, false, tap)?, keep))
+    }
+
+    fn scratch(&self, t: usize, rows_out: usize) -> Scratch {
+        let c = &self.cfg;
+        let (hd, kv) = (c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
+        let z = |n: usize| self.gpu.zeros::<f32>(n);
+        Scratch {
+            ids: self.gpu.zeros(t),
+            x: z(t * c.hidden_size),
+            h: z(t * c.hidden_size),
+            q: z(t * hd),
+            k: z(t * kv),
+            v: z(t * kv),
+            g: z(t * hd),
+            o: z(t * hd),
+            a: z(t * c.hidden_size),
+            m1: z(t * c.intermediate_size),
+            m2: z(t * c.intermediate_size),
+            logits: z(rows_out * c.vocab_size),
+        }
+    }
+
+    pub(crate) fn qmv(&self, b: &mut Batch, w: &Q4, x: mtl::Arg, y: mtl::Arg, t: usize) {
+        if self.matmul == Matmul::Mlx {
+            let (codes, s, bias) = (w.codes.arg(), w.mlx_scales.arg(), w.mlx_biases.arg());
+            if crate::smallbatch::SmallBatch::supports(w.n, w.k, t) {
+                self.kn.small.encode(b, codes, s, bias, x, y, w.n, w.k, t);
+            } else if t > 4 && self.prefill == Prefill::F16 {
+                let mut sc = self.scratch16.lock().unwrap();
+                if sc.0.len() < t * w.k {
+                    sc.0 = self.gpu.zeros(t * w.k);
+                }
+                if sc.1.len() < t * w.n {
+                    sc.1 = self.gpu.zeros(t * w.n);
+                }
+                let (nx, ny) = (t * w.k, t * w.n);
+                b.threads(&self.kn.to16, &[x, sc.0.arg(), Arg::u32(nx as u32)], [nx, 1, 1], [256, 1, 1]);
+                let (s16, b16) = &w.mlx16;
+                self.kn.mlx.encode16(b, codes, s16.arg(), b16.arg(), sc.0.arg(), sc.1.arg(), w.n, w.k, t);
+                b.threads(&self.kn.from16, &[sc.1.arg(), y, Arg::u32(ny as u32)], [ny, 1, 1], [256, 1, 1]);
+            } else {
+                self.kn.mlx.encode(b, codes, s, bias, x, y, w.n, w.k, t, t > 4);
+            }
+            return;
+        }
+        if t >= QMM_MIN_TOKENS && self.use_qmm {
+            let q = |k: &str| QMM.iter().find(|x| x.0 == k).unwrap().1;
+            let (bm, bn) = (q("SGM") * q("FM") * 8, q("SGN") * q("FN") * 8);
+            b.groups(
+                &self.kn.qmm,
+                &[w.codes.arg(), w.scales.arg(), w.offsets.arg(), x, y, Arg::u32(w.n as u32), Arg::u32(w.k as u32), Arg::u32(t as u32)],
+                [w.n.div_ceil(bn), t.div_ceil(bm), 1],
+                [q("SGM") * q("SGN") * 32, 1, 1],
+            );
+            return;
+        }
+        let per_group = QMV_ROWS * QMV_SIMD_GROUPS;
+        let (p, tb) = if t == 1 { (&self.kn.qmv, 1) } else { (&self.kn.qmv_batch, QMV_TOKENS) };
+        b.groups(
+            p,
+            &[w.codes.arg(), w.scales.arg(), w.offsets.arg(), x, y, Arg::u32(w.n as u32), Arg::u32(w.k as u32), Arg::u32(t as u32)],
+            [w.n.div_ceil(per_group), t.div_ceil(tb), 1],
+            [QMV_SIMD_GROUPS * 32, 1, 1],
+        );
+    }
+
+    /// Profiling only: runs what `b` holds as `kind` and starts a new batch.
+    fn cut(&self, b: &mut Batch, kind: &'static str) -> Result<()> {
+        if let Some(p) = &self.profile {
+            let done = std::mem::replace(b, self.gpu.batch());
+            let n = done.dispatches;
+            let t = done.run()?;
+            let mut p = p.lock().unwrap();
+            match p.iter_mut().find(|(k, _, _)| *k == kind) {
+                Some(e) => {
+                    e.1 += t;
+                    e.2 += n;
+                }
+                None => p.push((kind, t, n)),
+            }
+        }
+        Ok(())
+    }
+
+    fn norm(&self, b: &mut Batch, p: &Pipeline, x: Arg, w: Arg, out: Arg, n: usize, eps: f32, t: usize) {
+        b.groups(p, &[x, w, out, Arg::u32(n as u32), Arg::f32(eps)], [t, 1, 1], [NORM_THREADS, 1, 1]);
+    }
+
+    /// Runs `ids` at positions cache.len() .., appends their K/V to the cache, and returns float32
+    /// logits: for every token if `all`, else for the last one only. Runs in chunks of CHUNK.
+    pub fn forward(&self, ids: &[u32], cache: &mut Cache, all: bool) -> Result<Vec<f32>> {
+        self.forward_tap(ids, cache, all, None)
+    }
+
+    /// forward, with a tap reading the hidden states.
+    pub fn forward_tap(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap>) -> Result<Vec<f32>> {
+        if ids.is_empty() || cache.len() + ids.len() > cache.max_len {
+            bail!("{} tokens don't fit: the cache holds {} of {}", ids.len(), cache.len(), cache.max_len);
+        }
+        let mut out = vec![];
+        let chunks: Vec<&[u32]> = ids.chunks(self.chunk).collect();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let logits = self.forward_chunk(chunk, cache, all, reborrow(&mut tap))?; // not `all`: the chunk's last row
+            if all {
+                out.extend(logits);
+            } else if i + 1 == chunks.len() {
+                out = logits;
+            }
+        }
+        Ok(out)
+    }
+
+    fn forward_chunk(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap>) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        let t = ids.len();
+        let (hid, inter, d) = (c.hidden_size, c.intermediate_size, c.head_dim);
+        let (hd, kv) = (c.num_heads * d, c.num_kv_heads * d);
+        let pos0 = cache.len() as i32;
+        let kvi = cache.kv.index();
+        let rows_out = if all { t } else { 1 };
+        let mut s = self.scratch(t, rows_out);
+        s.ids.as_mut_slice().iter_mut().zip(ids).for_each(|(a, &b)| *a = b as i32);
+        let kn = &self.kn;
+        let longest = |l: &Layer| l.window.map_or(cache.len() + t, |w| w.min(cache.len() + t));
+        let splits = self.layers.iter().map(|l| self.attn.splits(t, longest(l))).max().unwrap_or(1);
+        let partials = self.attn.partials(&self.gpu, t, splits);
+        let read = tap.as_ref().is_some_and(|tp| tp.wants(pos0 as usize, t));
+        let mut b = self.gpu.batch();
+        b.groups(
+            &kn.embed,
+            &[self.embed.codes.arg(), self.embed.scales.arg(), self.embed.offsets.arg(), s.ids.arg(), s.x.arg(),
+              Arg::u32(hid as u32), Arg::f32(c.rms_norm_eps)],
+            [t, 1, 1],
+            [NORM_THREADS, 1, 1],
+        );
+        self.cut(&mut b, "embed")?;
+        for (i, l) in self.layers.iter().enumerate() {
+            self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.input_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
+            self.cut(&mut b, "norms")?;
+            self.qmv(&mut b, &l.q, s.h.arg(), s.q.arg(), t);
+            self.qmv(&mut b, &l.k, s.h.arg(), s.k.arg(), t);
+            self.qmv(&mut b, &l.v, s.h.arg(), s.v.arg(), t);
+            self.qmv(&mut b, &l.gate, s.h.arg(), s.g.arg(), t);
+            self.cut(&mut b, "matmul q k v gate")?;
+            for (buf, heads, mult) in [(&s.q, c.num_heads, c.qk_scale), (&s.k, c.num_kv_heads, 1.0)] {
+                b.groups(
+                    &kn.qk,
+                    &[buf.arg(), Arg::u32(heads as u32), Arg::f32(c.rms_norm_eps), Arg::f32(mult), Arg::f32(l.theta), Arg::i32(pos0)],
+                    [t * heads, 1, 1],
+                    [32, 1, 1],
+                );
+            }
+            self.cut(&mut b, "q/k norm + rope")?;
+            b.threads(
+                &kn.kv_store[kvi],
+                &[s.k.arg(), s.v.arg(), cache.k[i].arg(), cache.v[i].arg(), Arg::u32((t * kv) as u32), Arg::u32(kv as u32),
+                  Arg::i32(pos0), Arg::u32(cache.ring[i] as u32)],
+                [t * kv, 1, 1],
+                [256, 1, 1],
+            );
+            self.cut(&mut b, "kv store")?;
+            self.attn.encode(
+                &mut b, cache.kv, s.q.arg(), cache.k[i].arg(), cache.v[i].arg(), s.o.arg(), &partials, t,
+                pos0 as usize, l.window, cache.ring[i], None,
+            );
+            self.cut(&mut b, if l.window.is_some() { "attention (window)" } else { "attention (global)" })?;
+            b.threads(&kn.gate_mul, &[s.o.arg(), s.g.arg(), Arg::u32((t * hd) as u32)], [t * hd, 1, 1], [256, 1, 1]);
+            self.cut(&mut b, "elementwise")?;
+            self.qmv(&mut b, &l.o, s.o.arg(), s.a.arg(), t);
+            self.cut(&mut b, "matmul o")?;
+            self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_attn_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
+            self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.pre_ff_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
+            self.cut(&mut b, "norms")?;
+            self.qmv(&mut b, &l.mlp_gate, s.h.arg(), s.m1.arg(), t);
+            self.qmv(&mut b, &l.up, s.h.arg(), s.m2.arg(), t);
+            self.cut(&mut b, "matmul mlp gate up")?;
+            b.threads(&kn.swiglu, &[s.m1.arg(), s.m2.arg(), Arg::u32((t * inter) as u32)], [t * inter, 1, 1], [256, 1, 1]);
+            self.cut(&mut b, "elementwise")?;
+            self.qmv(&mut b, &l.down, s.m1.arg(), s.a.arg(), t);
+            self.cut(&mut b, "matmul mlp down")?;
+            self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_ff_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
+            self.cut(&mut b, "norms")?;
+            if let Some(tp) = tap.as_ref().filter(|_| read) {
+                if let Some(j) = tp.layers().iter().position(|&x| x == i) {
+                    let stride = tp.layers().len() * hid;
+                    b.threads(
+                        &kn.copy_cols,
+                        &[s.x.arg(), tp.buffer().arg_at(j * hid), Arg::u32(hid as u32), Arg::u32(stride as u32), Arg::u32((t * hid) as u32)],
+                        [t * hid, 1, 1],
+                        [256, 1, 1],
+                    );
+                }
+            }
+        }
+        let first = t - rows_out;
+        self.norm(&mut b, &kn.norm_scaled, s.x.arg_at(first * hid), self.norm.arg(), s.h.arg(), hid, c.rms_norm_eps, rows_out);
+        self.cut(&mut b, "norms")?;
+        self.qmv(&mut b, &self.lm_head, s.h.arg(), s.logits.arg(), rows_out);
+        self.cut(&mut b, "lm_head")?;
+        let n = rows_out * c.vocab_size;
+        b.threads(
+            &kn.softcap,
+            &[s.logits.arg(), Arg::u32(n as u32), Arg::f32(c.softcap), Arg::f32(c.output_multiplier)],
+            [n, 1, 1],
+            [256, 1, 1],
+        );
+        let _ = &kn.norm_plain;
+        self.cut(&mut b, "elementwise")?;
+        if let Some(tp) = tap.as_deref_mut().filter(|_| read) {
+            tp.encode(self, &mut b, pos0 as usize, t);
+        }
+        self.cut(&mut b, "drafter context")?;
+        let gpu = b.run()?;
+        let total = &self.gpu_seconds;
+        let _ = total.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |x| {
+            Some((f64::from_bits(x) + gpu).to_bits())
+        });
+        cache.tokens.extend_from_slice(ids);
+        if let Some(tp) = tap {
+            tp.ran(pos0 as usize, ids, read);
+        }
+        Ok(s.logits.to_vec())
+    }
+}
+
+/// The tap for one more call, keeping it for the next.
+fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap>) -> Option<&'s mut dyn Tap> {
+    match tap {
+        Some(t) => {
+            let t: &'s mut dyn Tap = &mut **t;
+            Some(t)
+        }
+        None => None,
+    }
+}
+
+pub fn argmax(x: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &v) in x.iter().enumerate() {
+        if v > x[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
