@@ -2,7 +2,7 @@
 name = "server"
 version = "0.1.0"
 edition.workspace = true
-description = "muse-server: an OpenAI-style chat API over the Rust Muse engine, sessions keep exact token transcripts"
+description = "muse-server: OpenAI chat and Anthropic Messages APIs over the Rust Muse engine, sessions keep exact token transcripts"
 
 [[bin]]
 name = "muse-server"
@@ -15,4 +15,6 @@ mtl = { path = "../mtl" }
 anyhow.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "time"] }
+# stream::unfold for server-sent events; already in Cargo.lock through axum (no default features: no new crates)
+futures-util = { version = "0.3", default-features = false }

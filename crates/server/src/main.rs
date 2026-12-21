@@ -1,37 +1,82 @@
-//! muse-server: Muse Glimmer 1.5 on the Rust engine, behind an OpenAI-style chat API.
+//! muse-server: Muse Glimmer 1.5 on the Rust engine, behind OpenAI's chat API and Anthropic's
+//! Messages API.
 //!
 //!     muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
 //!                 [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+//!                 [--transcript own|client] [--prefix-reuse on|off] [--check-reuse] [--log FILE]
 //!
-//! POST /v1/chat/completions takes OpenAI chat requests, tools included, plus two extensions:
-//! "session" (default "default") and "reasoning_effort" (low | medium | high | xhigh; default
-//! high). A session keeps its KV cache and its exact token transcript: when the next request sends
-//! our reply back followed by tool results or user messages, with the same tools and effort, only
-//! those are tokenized and prefilled. Changed tools or effort render the conversation afresh.
-//! Responses carry "timings" (prefill and decode seconds and rates, and "prefix_reason": why the
-//! prompt did or didn't continue the transcript) next to "usage" (with cached tokens).
-//! A session's prompts all carry the date it started. A fresh prompt's system block (system
-//! message, tools, effort) is snapshotted where it ends, so later conversations with the same
-//! setup start there, in any session; --snapshots sets how many are kept (0: none).
-//! One engine thread owns the GPU; requests queue for it. With --draft (Meta's DFlash-2 drafter,
-//! Muse-Glimmer-1.5-30B-INT4-assistant), greedy requests (temperature 0) decode speculatively:
-//! the same tokens, several per forward; "timings" then counts drafts made and accepted.
+//! POST /v1/chat/completions takes OpenAI chat requests, tools and `stream` included, plus
+//! "session". POST /v1/messages takes Anthropic Messages requests (Claude Code's), streamed or not,
+//! and /v1/messages/count_tokens counts one's prompt; GET /v1/models lists the model. Both APIs
+//! become the same prompt for the same conversation (anthropic.rs says how), so the model sees the
+//! same tokens either way.
+//!
+//! Effort: "reasoning_effort" (low | medium | high | xhigh; none and minimal are low, max is
+//! xhigh; default high), or Anthropic's thinking settings (see anthropic.rs). Every response's
+//! timings say the effort used and the one asked for.
+//!
+//! Sessions: a session keeps its KV cache and its exact token transcript. When the next request
+//! sends our reply back followed by tool results, user messages or system notices, with the same
+//! tools and effort, only those are tokenized and prefilled. Changed tools or effort render the
+//! conversation afresh. A request names its session ("session"), or the server picks one: the
+//! session it continues, else one that holds its start past the system block, else a new one in
+//! place of the least recently used (--sessions sets how many). A session's prompts all carry the
+//! date it started. A fresh prompt's system block (system message, tools, effort) is snapshotted
+//! where it ends, so later conversations with the same setup start there, in any session;
+//! --snapshots sets how many are kept (0: none). Every prompt's end is checkpointed, so a next
+//! prompt that leaves the reply out rewinds there.
+//!
+//! For experiments: --transcript client renders every prompt from the client's messages, as
+//! llama.cpp does, instead of continuing the session's own tokens; --prefix-reuse off prefills
+//! every prompt from token 0; --check-reuse compares each request's logits with a full prefill's
+//! (timings.reuse_check, decode_check; untimed: it doubles the prefill); --log appends every
+//! request's timings to FILE as JSON Lines.
+//!
+//! Responses carry "timings" (prefill and decode seconds and rates, the session and how it was
+//! picked, "prefix_reason": why the prompt did or didn't continue the transcript, and more) next to
+//! "usage" (with cached tokens); streams carry them on the last chunk or message_delta. One engine
+//! thread owns the GPU; requests queue for it (timings.queue_ms). With --draft (Meta's DFlash-2
+//! drafter, Muse-Glimmer-1.5-30B-INT4-assistant), greedy requests (temperature 0) decode
+//! speculatively: the same tokens, several per forward; "timings" then counts drafts made and
+//! accepted.
 
+mod anthropic;
 mod engine;
+mod openai;
+mod reply;
 
+use std::convert::Infallible;
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-type Job = (Value, oneshot::Sender<Result<Value, String>>);
+use engine::{Event, Reply, Request, Transcript};
+
+/// What the engine thread sends back for a request: events while it works (streams only), then
+/// the reply or the error.
+enum Msg {
+    Event(Event),
+    Done(Result<Reply, String>),
+}
+
+struct Job {
+    req: Request,
+    stream: bool,
+    api: &'static str,
+    tx: UnboundedSender<Msg>,
+}
 
 struct Args {
     model_dir: PathBuf,
@@ -44,7 +89,15 @@ struct Args {
     draft: Option<PathBuf>,
     draft_k: usize,
     draft_block: usize,
+    transcript: Transcript,
+    prefix_reuse: bool,
+    check_reuse: bool,
+    log: Option<PathBuf>,
 }
+
+const USAGE: &str = "muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
+            [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+            [--transcript own|client] [--prefix-reuse on|off] [--check-reuse] [--log FILE]";
 
 fn args() -> Result<Args> {
     let mut a = Args {
@@ -58,6 +111,10 @@ fn args() -> Result<Args> {
         draft: None,
         draft_k: 7,
         draft_block: 8,
+        transcript: Transcript::Own,
+        prefix_reuse: true,
+        check_reuse: false,
+        log: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -85,9 +142,24 @@ fn args() -> Result<Args> {
                     k => bail!("--kv is bf16 or f32, not {k}"),
                 }
             }
+            "--transcript" => {
+                a.transcript = match val()?.as_str() {
+                    "own" => Transcript::Own,
+                    "client" => Transcript::Client,
+                    t => bail!("--transcript is own or client, not {t}"),
+                }
+            }
+            "--prefix-reuse" => {
+                a.prefix_reuse = match val()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    r => bail!("--prefix-reuse is on or off, not {r}"),
+                }
+            }
+            "--check-reuse" => a.check_reuse = true,
+            "--log" => a.log = Some(PathBuf::from(val()?)),
             "-h" | "--help" => {
-                println!("muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]");
-                println!("            [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]");
+                println!("{USAGE}");
                 std::process::exit(0);
             }
             f => bail!("unknown flag {f}"),
@@ -96,7 +168,19 @@ fn args() -> Result<Args> {
     if a.model_dir.as_os_str().is_empty() {
         bail!("--model-dir is required (the Muse-Glimmer-1.5-30B-INT4 snapshot)");
     }
+    if a.check_reuse && !a.prefix_reuse {
+        bail!("--check-reuse compares reused prefills with full ones: it needs --prefix-reuse on");
+    }
     Ok(a)
+}
+
+#[derive(Clone)]
+struct App {
+    jobs: Arc<Mutex<mpsc::Sender<Job>>>,
+    chat: Arc<chat::Chat>,
+    today: fn() -> String,
+    max_context: usize,
+    streams: Arc<AtomicU64>,
 }
 
 #[tokio::main]
@@ -131,41 +215,200 @@ async fn main() -> Result<()> {
     eng.drafter = drafter;
     eng.draft_k = a.draft_k;
     eng.max_snapshots = a.snapshots;
-    let (tx, rx) = mpsc::channel::<Job>();
-    std::thread::spawn(move || {
-        for (body, reply) in rx {
-            let out = eng.complete(&body).map_err(|e| format!("{e:#}"));
-            let _ = reply.send(out);
-        }
-    });
-    let app = Router::new()
+    eng.transcript = a.transcript;
+    eng.prefix_reuse = a.prefix_reuse;
+    eng.check_reuse = a.check_reuse;
+    eprintln!(
+        "transcript {}, prefix reuse {}{}",
+        a.transcript.name(),
+        if a.prefix_reuse { "on" } else { "off" },
+        if a.check_reuse { ", checking every reuse against a full prefill" } else { "" }
+    );
+    let app = App {
+        chat: Arc::clone(&eng.chat),
+        jobs: Arc::new(Mutex::new(spawn_engine(eng, a.log.clone())?)),
+        today: chat::today,
+        max_context: a.max_context,
+        streams: Arc::new(AtomicU64::new(0)),
+    };
+    let router = Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/v1/chat/completions", post(complete))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
         .layer(axum::extract::DefaultBodyLimit::max(256 << 20)) // long agent histories exceed the 2 MB default
-        .with_state(Arc::new(std::sync::Mutex::new(tx)));
+        .with_state(app);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
     eprintln!("listening on http://127.0.0.1:{}", a.port);
-    axum::serve(listener, app).await?;
+    axum::serve(listener, router).await?;
     Ok(())
 }
 
-async fn complete(
-    State(tx): State<Arc<std::sync::Mutex<mpsc::Sender<Job>>>>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if body.get("stream").and_then(Value::as_bool) == Some(true) {
-        let e = json!({"error": {"message": "streaming isn't supported yet"}});
-        return Err((StatusCode::BAD_REQUEST, Json(e)));
-    }
-    let (reply, wait) = oneshot::channel();
-    tx.lock().unwrap().send((body, reply)).map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": {"message": "engine stopped"}}))))?;
-    match wait.await {
-        Ok(Ok(v)) => Ok(Json(v)),
-        Ok(Err(e)) => {
-            let client_error = ["context_length_exceeded", "invalid_request"].iter().any(|p| e.starts_with(p));
-            let code = if client_error { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
-            Err((code, Json(json!({"error": {"message": e}}))))
+/// The engine thread: it owns the GPU and runs the jobs in the order they come.
+fn spawn_engine(mut eng: engine::Engine, log: Option<PathBuf>) -> Result<mpsc::Sender<Job>> {
+    let mut log = match log {
+        Some(p) => Some(std::fs::OpenOptions::new().create(true).append(true).open(&p).with_context(|| format!("--log {}", p.display()))?),
+        None => None,
+    };
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::spawn(move || {
+        for job in rx {
+            if job.tx.is_closed() {
+                continue; // the client left while its request waited
+            }
+            let (stream, out) = (job.stream, job.tx.clone());
+            let mut sink = |e: Event| if stream { out.send(Msg::Event(e)).is_ok() } else { !out.is_closed() };
+            let done = eng.run(&job.req, &mut sink).map_err(|e| format!("{e:#}"));
+            if let (Some(f), Ok(r)) = (log.as_mut(), &done) {
+                let line = json!({"time": openai::now(), "api": job.api, "stream": stream, "prompt_tokens": r.prompt_tokens,
+                                  "cached_tokens": r.cached, "completion_tokens": r.completion_tokens,
+                                  "finish": openai::finish(r.finish), "timings": r.timings});
+                let _ = writeln!(f, "{line}");
+            }
+            let _ = job.tx.send(Msg::Done(done));
         }
-        Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": "engine dropped the request"}})))),
+    });
+    Ok(tx)
+}
+
+fn json_response(status: u16, v: Value) -> Response {
+    (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(v)).into_response()
+}
+
+impl App {
+    fn submit(&self, req: Request, stream: bool, api: &'static str) -> Result<UnboundedReceiver<Msg>, String> {
+        let (tx, rx) = unbounded_channel();
+        self.jobs.lock().unwrap().send(Job { req, stream, api, tx }).map_err(|_| "the engine stopped".to_string())?;
+        Ok(rx)
     }
+}
+
+/// The reply, or the error, once the engine is done.
+async fn done(rx: &mut UnboundedReceiver<Msg>) -> Result<Reply, String> {
+    while let Some(m) = rx.recv().await {
+        if let Msg::Done(r) = m {
+            return r;
+        }
+    }
+    Err("the engine dropped the request".into())
+}
+
+/// A streamed request's first event: the engine has built its prompt, and it fits. Errors found
+/// before then come back as plain HTTP errors.
+async fn started(rx: &mut UnboundedReceiver<Msg>) -> Result<Event, String> {
+    match rx.recv().await {
+        Some(Msg::Event(e)) => Ok(e),
+        Some(Msg::Done(Err(e))) => Err(e),
+        Some(Msg::Done(Ok(_))) | None => Err("the engine dropped the request".into()),
+    }
+}
+
+/// A server-sent event stream: `head`, then what `render` makes of each message from the engine,
+/// with `keepalive` after 10 s without one (a long prefill, a queue).
+fn sse(head: Vec<String>, rx: UnboundedReceiver<Msg>, keepalive: &'static str, render: impl FnMut(Msg) -> Vec<String> + Send + 'static) -> Response {
+    let state = (rx, render, Some(head.concat()), false);
+    let stream = futures_util::stream::unfold(state, move |(mut rx, mut render, head, finished)| async move {
+        if let Some(h) = head {
+            return Some((Ok::<_, Infallible>(Bytes::from(h)), (rx, render, None, false)));
+        }
+        if finished {
+            return None;
+        }
+        tokio::select! {
+            m = rx.recv() => {
+                let m = m?;
+                let last = matches!(m, Msg::Done(_));
+                Some((Ok(Bytes::from(render(m).concat())), (rx, render, None, last)))
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => Some((Ok(Bytes::from_static(keepalive.as_bytes())), (rx, render, None, false))),
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+async fn chat_completions(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let fail = |e: &str| {
+        let (status, v) = openai::error(e);
+        json_response(status, v)
+    };
+    let req = match openai::request(&body) {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("{e:#}")),
+    };
+    let stream = body["stream"].as_bool() == Some(true);
+    let mut rx = match app.submit(req, stream, "chat.completions") {
+        Ok(rx) => rx,
+        Err(e) => return fail(&e),
+    };
+    if !stream {
+        return match done(&mut rx).await {
+            Ok(r) => Json(openai::response(&r)).into_response(),
+            Err(e) => fail(&e),
+        };
+    }
+    let first = match started(&mut rx).await {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    let id = format!("chatcmpl-s{}", app.streams.fetch_add(1, Ordering::Relaxed));
+    let mut s = openai::Stream::new(id, body["stream_options"]["include_usage"].as_bool() == Some(true));
+    let head = s.event(&first);
+    sse(head, rx, openai::KEEPALIVE, move |m| match m {
+        Msg::Event(e) => s.event(&e),
+        Msg::Done(Ok(r)) => s.done(&r),
+        Msg::Done(Err(e)) => s.error(&e),
+    })
+}
+
+async fn messages(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let fail = |e: &str| {
+        let (status, v) = anthropic::error(e);
+        json_response(status, v)
+    };
+    let (req, shape) = match anthropic::request(&body) {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("{e:#}")),
+    };
+    let stream = body["stream"].as_bool() == Some(true);
+    let mut rx = match app.submit(req, stream, "messages") {
+        Ok(rx) => rx,
+        Err(e) => return fail(&e),
+    };
+    if !stream {
+        return match done(&mut rx).await {
+            Ok(r) => Json(anthropic::response(&r, &shape)).into_response(),
+            Err(e) => fail(&e),
+        };
+    }
+    let first = match started(&mut rx).await {
+        Ok(e) => e,
+        Err(e) => return fail(&e),
+    };
+    let id = format!("msg_s{}", app.streams.fetch_add(1, Ordering::Relaxed));
+    let mut s = anthropic::Stream::new(id, shape);
+    let head = s.event(&first);
+    sse(head, rx, anthropic::PING, move |m| match m {
+        Msg::Event(e) => s.event(&e),
+        Msg::Done(Ok(r)) => s.done(&r),
+        Msg::Done(Err(e)) => s.error(&e),
+    })
+}
+
+async fn count_tokens(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    match anthropic::count_tokens(&body, &app.chat, &(app.today)()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            let (status, v) = anthropic::error(&format!("{e:#}"));
+            json_response(status, v)
+        }
+    }
+}
+
+async fn models(State(app): State<App>) -> Json<Value> {
+    Json(openai::models(app.max_context))
 }

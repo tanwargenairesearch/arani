@@ -186,37 +186,83 @@ either side of 32. On real Muse it prefills 96 tok/s; MLX's kernels (below) 109,
 
 ## R6: muse-server
 
-`POST /v1/chat/completions` takes OpenAI chat requests with tools, plus two extensions:
-- `session` keeps a conversation's KV cache and exact token transcript;
-- `reasoning_effort` maps to Muse's reasoning strength.
+Two APIs over one engine:
+- `POST /v1/chat/completions`: OpenAI chat requests with tools, streamed or not, plus a `session`
+  extension.
+- `POST /v1/messages`, plus `/v1/messages/count_tokens`: Anthropic Messages requests, as Claude Code
+  sends them, streamed or not.
+- `GET /v1/models` answers in both shapes.
 
-When a request sends back the session's messages and our last reply, followed by tool results or
-user messages, only those are tokenized and appended. The model's own tokens are never re-rendered,
-so the cache always matches. Clients rewrite replies (`null` content, re-serialized arguments), so
-the reply is compared by its text and its calls' ids, names and arguments. The transcript's system
-block holds the tools and the reasoning strength, so a continuing request that changes either is
-rendered whole too; otherwise the model would keep the old ones. An effort the server doesn't know
-is a 400. Any other request is rendered whole, and the cache still reuses its longest prefix.
-`timings.prefix_reason` says which case applied: continued, new session, history changed, tools
-changed or effort changed.
+The same conversation becomes the same prompt tokens through either API. Thinking blocks become
+reasoning; tool_use and tool_result become tool calls and tool messages. `cache_control` and the
+server tools are ignored, and `timings.ignored` lists what a request asked for that was ignored.
+Effort is `reasoning_effort` (low, medium, high, xhigh; none and minimal map to low, max to xhigh),
+or Anthropic's thinking settings: enabled or adaptive thinking takes `output_config.effort`, and no
+thinking is low. Every response gives the effort it used and the one requested.
 
-Prefix hygiene: a session's prompts all carry the date it started, so its system block stays the
-same past midnight. A fresh prompt's system block (system message, tools, effort) is snapshotted
-where it ends, so later conversations with the same setup start from there, in any session.
-`--snapshots N` sets how many are kept (default 4; 0 turns them off).
+Streams send reasoning and text as they decode, each tool call whole once it parses, a keepalive
+every 10 s of silence (a long prefill, a queue), and the timings at the end. A stream assembles into
+the same message as the non-streamed reply. With the drafter, `spec::decode_each` hands out each
+accepted token once.
 
-Responses carry `usage` (with `cached_tokens`) and llama.cpp-style `timings` (prefill and decode
-milliseconds and rates, KV bytes). Tool calls the model wrote badly come back with an `x_error`
-explaining why.
+Sessions keep a conversation's KV cache and exact token transcript. A request that names no
+`session` is routed: to the session whose conversation it continues; else to one whose cache holds
+its prompt well past the system block; else to a new session, in place of the least recently used.
+`--sessions N` sets how many (default 2). `timings.route` says which, and `timings.evicted` which
+session gave way.
 
-Tests:
+When a request sends back the session's messages and our last reply, followed by tool results, user
+messages or system notices, only those are tokenized and appended. The model's own tokens are never
+re-rendered, so the cache always matches. Clients rewrite replies (`null` content, re-serialized
+arguments, dropped reasoning, arguments filled in with the schema's default), so the reply is
+compared by its text and its calls' ids, names and arguments, without those defaults. If the client
+changed our reply, the transcript up to it stands, and the reply is written as the client has it.
+Our reasoning is put back in if the client dropped it and the calls are ours. The transcript's
+system block holds the tools and the reasoning strength, so a continuing request that changes
+either is rendered whole; otherwise the model would keep the old ones. An effort the server doesn't
+know is a 400. Any other request is rendered whole, and the cache still reuses its longest prefix.
+`timings.prefix_reason` says which case applied: continued, reply edited, new session, history
+changed, tools changed or effort changed.
+
+Prefix hygiene:
+- A session's prompts all carry the date it started, so its system block stays the same past
+  midnight.
+- A fresh prompt's system block (system message, tools, effort) is snapshotted where it ends, so
+  later conversations with the same setup start from there, in any session. `--snapshots N` sets
+  how many are kept (default 4; 0 turns them off).
+- Every prompt's end is checkpointed (`Cache::checkpoint`), so a next prompt that leaves the reply
+  out rewinds there. `timings.checkpoint_ms` gives the copy's time.
+
+Switches for experiments:
+- `--transcript client` renders every prompt from the client's messages, as llama.cpp does.
+- `--prefix-reuse off` prefills every prompt from token 0.
+- `--check-reuse` prefills each prompt again in a scratch cache and compares logits: the argmax,
+  the largest difference, and the top-2 margin, after prefill (`reuse_check`) and for the first 64
+  decoded tokens (`decode_check`, decode path against prefill path). It is untimed: it doubles the
+  prefill.
+- `--log FILE` appends every request's timings as JSON Lines.
+
+Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
+llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
+`tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+
+Tests (37, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
-  writes;
-- a changed history renders afresh;
-- a changed tool list or effort renders afresh, with the new tools or effort in the system block;
+  writes, system notices and images included;
+- a changed history renders afresh; a changed tool list or effort renders afresh, with the new
+  tools or effort in the system block;
+- a reply sent back without its reasoning, or with schema defaults filled in, continues;
+- an edited reply keeps the transcript before it, and our reasoning goes back only into our own
+  calls;
 - user messages are written as the template writes them;
-- a session keeps its date;
-- a new conversation starts from the system block's snapshot, in its own session or another;
+- a session keeps its date; a new conversation starts from the system block's snapshot;
+- routing finds a conversation's session, and a prompt-end checkpoint serves a client that drops
+  the reply;
+- with reuse off every prompt is prefilled whole, and `--check-reuse` finds reuse equal to a
+  fresh prefill;
+- the reply builder streams what whole messages gave, commentary held until a call;
+- both APIs: streamed chunks and events add up to the reply, a Messages request is its chat
+  twin, and an overlong prompt fails as Anthropic's API does;
 - greedy, top-k and top-p sampling.
 
 ## R7: muse-bench

@@ -1,13 +1,17 @@
-//! The engine side of the server: sessions, prompts built token-exactly, generation, and the
-//! OpenAI-style response. Runs on one thread, which owns the GPU.
+//! The engine side of the server: sessions, prompts built token-exactly, generation, and the reply.
+//! Runs on one thread, which owns the GPU. It knows no wire format: openai.rs and anthropic.rs turn
+//! requests into a `Request` and the `Reply` and its `Event`s back into JSON and server-sent events.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use chat::{parse_tool_call, tool_result_text, user_text, Chat, Render, NEXT_ASSISTANT};
+use chat::{esc, esc_attr, esc_header, Chat, Render, NEXT_ASSISTANT};
 use muse::{argmax, Cache, DraftCache, Drafter, KvType, Muse, Snapshot, Tap};
 use serde_json::{json, Value};
+
+use crate::reply::{Builder, Call, Delta};
 
 /// Defaults: a snapshot point is at least this many tokens in, and this many snapshots are kept
 /// (each holds the sliding-window rings plus the global layers' rows so far, ~155 MB at 4k tokens
@@ -17,7 +21,25 @@ pub const MAX_SNAPSHOTS: usize = 4;
 
 /// The reasoning effort of a request that names none.
 pub const DEFAULT_EFFORT: &str = "high";
-const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// A request without a session goes to a session whose cache holds this many tokens of its
+/// conversation past the system block (the same conversation, edited), not just the block.
+const ROUTE_MARGIN: usize = 64;
+
+/// --check-reuse compares the logits of this many decoded tokens with a prefill's.
+const CHECK_ROWS: usize = 64;
+
+/// Muse's level for an effort as clients name it: Muse's four, OpenAI's none and minimal (Muse
+/// can't turn reasoning off: low is the least), and Anthropic's max.
+pub fn effort(name: &str) -> Option<&'static str> {
+    match name {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
 
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
@@ -35,18 +57,27 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// The request's setup. An omitted effort is the server's default, never an earlier
-    /// request's: the "default" session is shared by clients that send no session.
+    /// A chat-completions request's setup. The effort is "reasoning_effort", else
+    /// "reasoning": {"effort"}, else "chat_template_kwargs": {"reasoning_effort"}; an omitted one is
+    /// the server's default, never an earlier request's (clients that name no session share
+    /// sessions).
     pub fn of(body: &Value) -> Result<Self> {
         let tools = body.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())).cloned();
-        let effort = match body.get("reasoning_effort") {
-            None | Some(Value::Null) => DEFAULT_EFFORT,
-            Some(e) => match e.as_str() {
-                Some(s) if EFFORTS.contains(&s) => s,
-                _ => bail!("invalid_request: reasoning_effort is one of low, medium, high, xhigh, not {e}"),
+        let effort = match Self::requested(body) {
+            None => DEFAULT_EFFORT,
+            Some(e) => match e.as_str().and_then(effort) {
+                Some(s) => s,
+                None => bail!("invalid_request: reasoning_effort is one of low, medium, high, xhigh (or none, minimal, max), not {e}"),
             },
         };
         Ok(Self { tools, effort: effort.to_string() })
+    }
+
+    /// The effort as the request names it, if it does.
+    pub fn requested(body: &Value) -> Option<&Value> {
+        [&body["reasoning_effort"], &body["reasoning"]["effort"], &body["chat_template_kwargs"]["reasoning_effort"]]
+            .into_iter()
+            .find(|v| !v.is_null())
     }
 }
 
@@ -58,6 +89,9 @@ pub enum Start {
     HistoryChanged,
     ToolsChanged,
     EffortChanged,
+    /// the client sent our last reply back changed: the transcript up to it stands, the reply is
+    /// written as the client has it
+    ReplyEdited,
 }
 
 impl Start {
@@ -68,7 +102,106 @@ impl Start {
             Start::HistoryChanged => "history changed",
             Start::ToolsChanged => "tools changed",
             Start::EffortChanged => "effort changed",
+            Start::ReplyEdited => "reply edited",
         }
+    }
+}
+
+/// Whose record of the conversation a prompt is built from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Transcript {
+    /// the session's own tokens, the model's included, when the request continues them
+    Own,
+    /// the client's messages, rendered afresh every time (as llama.cpp does); the cache still
+    /// reuses the tokens that match
+    Client,
+}
+
+impl Transcript {
+    pub fn name(self) -> &'static str {
+        match self {
+            Transcript::Own => "own",
+            Transcript::Client => "client",
+        }
+    }
+}
+
+/// One request, whatever API it came by.
+#[derive(Clone, Debug)]
+pub struct Request {
+    /// in the template's form: roles system, developer, user, assistant (content,
+    /// reasoning_content, tool_calls), tool
+    pub messages: Vec<Value>,
+    pub setup: Setup,
+    /// the effort as the client named it, for the record (None: not named)
+    pub effort_requested: Option<Value>,
+    pub max_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub seed: Option<u64>,
+    /// None: the server picks one (Engine::route)
+    pub session: Option<String>,
+    /// fields accepted but not acted on, reported in the timings
+    pub ignored: Vec<String>,
+    /// tool calls get ids "{id_prefix}{request}_{index}"
+    pub id_prefix: &'static str,
+    /// when the request reached the server
+    pub received: Instant,
+}
+
+/// What the engine tells the client while it works, for streaming.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// the prompt is built and fits: its length and the tokens the cache will reuse
+    Started { prompt_tokens: usize, cached: usize },
+    Delta(Delta),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Finish {
+    Stop,
+    Length,
+    ToolCalls,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reply {
+    /// the request's number
+    pub n: u64,
+    pub reasoning: String,
+    pub content: String,
+    pub calls: Vec<Call>,
+    pub finish: Finish,
+    pub prompt_tokens: usize,
+    pub cached: usize,
+    pub completion_tokens: usize,
+    pub timings: Value,
+}
+
+impl Reply {
+    /// The reply as a chat-completions assistant message: what the session keeps, and what a
+    /// client sends back to continue it.
+    pub fn message(&self) -> Value {
+        let mut m = json!({"role": "assistant", "content": self.content});
+        if !self.reasoning.is_empty() {
+            m["reasoning_content"] = json!(self.reasoning);
+        }
+        if !self.calls.is_empty() {
+            let calls: Vec<Value> = self
+                .calls
+                .iter()
+                .map(|c| {
+                    let mut v = json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments.to_string()}});
+                    if let Some(e) = &c.error {
+                        v["x_error"] = json!(e);
+                    }
+                    v
+                })
+                .collect();
+            m["tool_calls"] = json!(calls);
+        }
+        m
     }
 }
 
@@ -77,7 +210,7 @@ pub struct Engine {
     /// with a drafter, greedy requests decode speculatively, up to draft_k drafts per step
     pub drafter: Option<Drafter>,
     pub draft_k: usize,
-    pub chat: Chat,
+    pub chat: Arc<Chat>,
     pub max_context: usize,
     pub kv: KvType,
     pub max_sessions: usize,
@@ -87,11 +220,20 @@ pub struct Engine {
     pub min_snapshot: usize,
     /// today's date, YYYY-MM-DD, read when a session starts (tests set the clock)
     pub today: fn() -> String,
+    pub transcript: Transcript,
+    /// false: every request is prefilled from token 0 (no session cache, snapshot or checkpoint)
+    pub prefix_reuse: bool,
+    /// compare each request's logits with a full prefill's (see Engine::run)
+    pub check_reuse: bool,
     sessions: HashMap<String, Session>,
     /// caches at prefixes that sessions share (the system prompt and tools, say), with last use
     snapshots: Vec<(Snapshot, u64)>,
+    /// --check-reuse's cache for the full prefill
+    scratch: Option<Cache>,
     clock: u64,
     calls: u64,
+    /// sessions the server named ("auto-N")
+    auto: u64,
 }
 
 /// One conversation's cache, and what its tokens are: the messages so far (the assistant's last
@@ -102,6 +244,8 @@ struct Session {
     draft: Option<DraftCache>,
     messages: Vec<Value>,
     transcript: Vec<u32>,
+    /// the last prompt's length: `transcript` is that prompt, then the reply's tokens
+    prompt_len: usize,
     /// what `transcript` was rendered with
     setup: Setup,
     /// "Current date:" in every prompt this session renders, fixed when it starts: a new date
@@ -118,24 +262,84 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-/// Did the client send back our reply? Clients rewrite details (null for "", key order), so
-/// compare what matters: the text and the tool calls' ids, names and arguments.
-fn same_reply(ours: &Value, theirs: &Value) -> bool {
+/// What the template's render_content writes for a message's content: text escaped, a
+/// placeholder for each image and video.
+fn rendered(content: &Value) -> String {
+    match content {
+        Value::String(s) => esc(s),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| match p["type"].as_str().unwrap_or("") {
+                "image" | "input_image" | "image_url" => "<|patch|>".to_string(),
+                "video" | "input_video" | "video_url" => "<|video|>".to_string(),
+                "text" | "input_text" | "output_text" => esc(p["text"].as_str().unwrap_or("")),
+                _ => String::new(),
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Images in a request's messages (and tool results): the model sees only their placeholders
+/// until muse-rs runs the vision tower.
+fn images(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .filter(|p| matches!(p["type"].as_str(), Some("image" | "input_image" | "image_url")))
+        .count()
+}
+
+/// A tool call's arguments without the ones a client may fill in from the tool's schema: keys
+/// whose value is the parameter's "default" (Claude Code sends an Edit call back with
+/// "replace_all": false added).
+fn without_defaults(name: &str, args: &Value, tools: Option<&Value>) -> Value {
+    let props = tools
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|t| t["function"]["name"] == name))
+        .map(|t| &t["function"]["parameters"]["properties"]);
+    match (props, args) {
+        (Some(props), Value::Object(m)) => Value::Object(
+            m.iter().filter(|(k, v)| props[k.as_str()].get("default") != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ),
+        _ => args.clone(),
+    }
+}
+
+/// Did the client send back our reply? Clients rewrite details (null for "", key order, defaults
+/// from the tools' schemas), so compare what matters: the text and the tool calls' ids, names and
+/// arguments.
+fn same_reply(ours: &Value, theirs: &Value, tools: Option<&Value>) -> bool {
     let calls = |m: &Value| -> Vec<(String, String, Value)> {
         m["tool_calls"]
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|c| {
+                        let name = c["function"]["name"].as_str().unwrap_or("").to_string();
                         let args = &c["function"]["arguments"];
                         let args = args.as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_else(|| args.clone());
-                        (c["id"].as_str().unwrap_or("").into(), c["function"]["name"].as_str().unwrap_or("").into(), args)
+                        let args = without_defaults(&name, &args, tools);
+                        (c["id"].as_str().unwrap_or("").into(), name, args)
                     })
                     .collect()
             })
             .unwrap_or_default()
     };
     theirs["role"] == "assistant" && text_of(&ours["content"]) == text_of(&theirs["content"]) && calls(ours) == calls(theirs)
+}
+
+/// Does `messages` take up a session's conversation (`prev`, ending in our reply): the same
+/// messages before our reply, an assistant message in its place, then tool results, user messages
+/// or system notices?
+fn follows(prev: &[Value], messages: &[Value]) -> bool {
+    let k = prev.len();
+    k > 0
+        && messages.len() > k
+        && messages[..k - 1] == prev[..k - 1]
+        && messages[k - 1]["role"] == "assistant"
+        && messages[k..].iter().all(|m| matches!(m["role"].as_str(), Some("tool" | "user" | "system" | "developer")))
 }
 
 /// Messages ready for the template: tool-call arguments as objects (the template refuses strings).
@@ -156,68 +360,112 @@ fn for_template(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+fn render_text(chat: &Chat, messages: &[Value], setup: &Setup, date: Option<&str>, generation: bool) -> Result<String> {
+    let opts = Render { add_generation_prompt: generation, reasoning_effort: &setup.effort, current_date: date };
+    chat.render(&Value::Array(for_template(messages)), setup.tools.as_ref(), &opts)
+}
+
+/// The token ids the template writes for `messages` with `setup`.
+pub(crate) fn render_ids(chat: &Chat, messages: &[Value], setup: &Setup, date: Option<&str>) -> Result<Vec<u32>> {
+    chat.encode(&render_text(chat, messages, setup, date, true)?)
+}
+
 /// The prompt's token ids for `messages`, and whether it continues the session. It does when the
-/// request sends back the session's messages (`prev`, ending in our reply) followed by tool results
-/// or user messages, with the setup the session's transcript was rendered with (`was`): then the
-/// prompt is the session's exact `transcript` (the model's own tokens) plus those messages.
-/// Otherwise the template renders the whole conversation with the request's setup (`now`); the
-/// cache still reuses the longest prefix it holds.
+/// request sends back the session's messages (`prev`, ending in our reply) followed by tool
+/// results, user messages or system notices, with the setup the session's transcript was rendered
+/// with (`was`): then the prompt is the session's exact `transcript` (the model's own tokens) plus
+/// those messages. If the client changed our reply, the transcript up to it (its first
+/// `prompt_len` tokens, the last prompt) stands, and the reply follows as the client has it, with
+/// our reasoning if the client dropped it. `follow_client` renders every prompt from the messages
+/// instead. Otherwise the template renders the whole conversation with the request's setup
+/// (`now`); the cache still reuses the longest prefix it holds.
+#[allow(clippy::too_many_arguments)]
 pub fn build_prompt(
     chat: &Chat,
     prev: &[Value],
     transcript: &[u32],
+    prompt_len: usize,
     was: &Setup,
     messages: &[Value],
     now: &Setup,
     date: Option<&str>,
+    follow_client: bool,
 ) -> Result<(Vec<u32>, Start)> {
     let k = prev.len();
-    let continues = k > 0
-        && messages.len() > k
-        && messages[..k - 1] == prev[..k - 1]
-        && same_reply(&prev[k - 1], &messages[k - 1])
-        && messages[k..].iter().all(|m| matches!(m["role"].as_str(), Some("tool" | "user")));
     // The transcript's system block holds the tools and the effort it was rendered with: a
     // request that changes either must be rendered afresh, or the model keeps the old ones.
     let start = if k == 0 {
         Start::NewSession
-    } else if !continues {
+    } else if !follows(prev, messages) {
         Start::HistoryChanged
     } else if now.tools != was.tools {
         Start::ToolsChanged
     } else if now.effort != was.effort {
         Start::EffortChanged
-    } else {
+    } else if same_reply(&prev[k - 1], &messages[k - 1], now.tools.as_ref()) {
         Start::Continued
+    } else {
+        Start::ReplyEdited
     };
-    if start == Start::Continued {
-        let mut text = String::new();
-        for m in &messages[k..] {
-            let content = text_of(&m["content"]);
-            if m["role"] == "user" {
-                text += &user_text(&content);
-                continue;
-            }
-            let id = m["tool_call_id"].as_str();
-            let name = m["name"].as_str().map(String::from).or_else(|| {
-                messages[..k]
-                    .iter()
-                    .rev()
-                    .filter_map(|a| a["tool_calls"].as_array())
-                    .flatten()
-                    .find(|c| c["id"].as_str() == id)
-                    .and_then(|c| c["function"]["name"].as_str().map(String::from))
-            });
-            text += &tool_result_text(&name.context("a tool message with no name or matching tool_call_id")?, &content);
-        }
-        text += NEXT_ASSISTANT;
-        let mut ids = transcript.to_vec();
-        ids.extend(chat.encode(&text)?);
-        return Ok((ids, start));
+    if !matches!(start, Start::Continued | Start::ReplyEdited) || follow_client {
+        return Ok((render_ids(chat, messages, now, date)?, start));
     }
-    let opts = Render { add_generation_prompt: true, reasoning_effort: &now.effort, current_date: date };
-    let text = chat.render(&Value::Array(for_template(messages)), now.tools.as_ref(), &opts)?;
-    Ok((chat.encode(&text)?, start))
+    let mut ids = transcript.to_vec();
+    let mut text = String::new();
+    if start == Start::ReplyEdited {
+        let (ours, mut reply) = (&prev[k - 1], messages[k - 1].clone());
+        let said = |m: &Value, key: &str| m[key].as_str().is_some_and(|r| !r.is_empty());
+        let call_ids = |m: &Value| -> Vec<Value> {
+            m["tool_calls"].as_array().map(|a| a.iter().map(|c| c["id"].clone()).collect()).unwrap_or_default()
+        };
+        // our reasoning goes back only into our reply: the one in its place (`follows` checked the
+        // messages before it), making the same calls
+        if !said(&reply, "reasoning_content")
+            && !said(&reply, "reasoning")
+            && said(ours, "reasoning_content")
+            && call_ids(&reply) == call_ids(ours)
+        {
+            reply["reasoning_content"] = ours["reasoning_content"].clone();
+        }
+        // the template writes the reply after the prompt's "<|start|>assistant"
+        let head = render_text(chat, &messages[..k - 1], now, date, true)?;
+        let mut with_reply = messages[..k - 1].to_vec();
+        with_reply.push(reply);
+        let full = render_text(chat, &with_reply, now, date, false)?;
+        let Some(written) = full.strip_prefix(head.as_str()) else {
+            return Ok((render_ids(chat, messages, now, date)?, Start::HistoryChanged));
+        };
+        ids.truncate(prompt_len);
+        text += written;
+    }
+    for m in &messages[k..] {
+        let content = rendered(&m["content"]);
+        match m["role"].as_str() {
+            Some("user") => text += &format!("<|start|>user<|message|>{content}<|eot|>"),
+            Some(role @ ("system" | "developer")) => text += &format!("<|start|>{role}<|message|>{content}<|eot|>"),
+            _ => {
+                let id = m["tool_call_id"].as_str();
+                let name = m["name"].as_str().map(String::from).or_else(|| {
+                    messages[..k]
+                        .iter()
+                        .rev()
+                        .filter_map(|a| a["tool_calls"].as_array())
+                        .flatten()
+                        .find(|c| c["id"].as_str() == id)
+                        .and_then(|c| c["function"]["name"].as_str().map(String::from))
+                });
+                let name = name.context("a tool message with no name or matching tool_call_id")?;
+                text += &format!(
+                    "<|start|>tool {}<|message|><tool_output name=\"{}\">\n{content}\n</tool_output><|eot|>",
+                    esc_header(&name),
+                    esc_attr(&name)
+                );
+            }
+        }
+    }
+    text += NEXT_ASSISTANT;
+    ids.extend(chat.encode(&text)?);
+    Ok((ids, start))
 }
 
 /// The token length of a fresh prompt's system block, if it is a token prefix of `ids`. The
@@ -230,6 +478,22 @@ pub fn system_len(chat: &Chat, messages: &[Value], setup: &Setup, date: Option<&
     let opts = Render { add_generation_prompt: false, reasoning_effort: &setup.effort, current_date: date };
     let block = chat.encode(&chat.render(&Value::Array(head), setup.tools.as_ref(), &opts)?)?;
     Ok((!block.is_empty() && ids.starts_with(&block)).then_some(block.len()))
+}
+
+/// Two logit vectors for the same position: does the argmax agree, how far apart are they, and
+/// how far the second's top two are apart (the margin a flip needs).
+fn compare(ours: &[f32], fresh: &[f32]) -> (bool, f32, f32, f32) {
+    let diff = ours.iter().zip(fresh).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    let scale = fresh.iter().map(|x| x.abs()).fold(0.0, f32::max);
+    let (mut top, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &x in fresh {
+        if x > top {
+            (top, second) = (x, top);
+        } else if x > second {
+            second = x;
+        }
+    }
+    (argmax(ours) == argmax(fresh), diff, top - second, scale)
 }
 
 struct Sampler {
@@ -286,81 +550,150 @@ impl Engine {
             muse,
             drafter: None,
             draft_k: 7,
-            chat,
+            chat: Arc::new(chat),
             max_context,
             kv,
             max_sessions,
             max_snapshots: MAX_SNAPSHOTS,
             min_snapshot: MIN_SNAPSHOT,
             today: chat::today,
+            transcript: Transcript::Own,
+            prefix_reuse: true,
+            check_reuse: false,
             sessions: HashMap::new(),
             snapshots: vec![],
+            scratch: None,
             clock: 0,
             calls: 0,
+            auto: 0,
         }
     }
 
-    fn session(&mut self, name: &str) -> &mut Session {
+    /// Makes `name` the most recently used session, creating it if needed; returns the session
+    /// that made room for it, if one went.
+    fn session(&mut self, name: &str) -> Option<String> {
         self.clock += 1;
+        let mut evicted = None;
         if !self.sessions.contains_key(name) {
-            while self.sessions.len() >= self.max_sessions {
+            while self.sessions.len() >= self.max_sessions.max(1) {
                 let oldest = self.sessions.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone()).unwrap();
                 self.sessions.remove(&oldest);
+                evicted = Some(oldest);
             }
             let cache = self.muse.new_cache(self.max_context, self.kv);
             let draft = self.drafter.as_ref().map(Drafter::new_cache);
             let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
             let date = (self.today)();
             self.sessions
-                .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], setup, date, last_used: 0 });
+                .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], prompt_len: 0, setup, date, last_used: 0 });
         }
-        let s = self.sessions.get_mut(name).unwrap();
-        s.last_used = self.clock;
-        s
+        self.sessions.get_mut(name).unwrap().last_used = self.clock;
+        evicted
     }
 
+    /// The session a request runs in, how it was picked, and the session evicted for it. A
+    /// request names its session, or the server picks, as llama.cpp picks a slot:
+    /// 1. "continues": a session whose conversation this request sends back and adds to (our last
+    ///    reply as we wrote it or not);
+    /// 2. "prefix": else a session whose cache holds the most of this prompt, if that reaches past
+    ///    the system block (the same conversation, edited or sent again), not merely the block
+    ///    that unrelated conversations share;
+    /// 3. "new": else a new session, in place of the least recently used if all are taken. A
+    ///    snapshot of the system block still serves it.
+    fn route(&mut self, req: &Request) -> Result<(String, &'static str, Option<String>)> {
+        if let Some(name) = &req.session {
+            let evicted = self.session(name);
+            return Ok((name.clone(), "named", evicted));
+        }
+        let going_on = self.sessions.iter().filter(|(_, s)| follows(&s.messages, &req.messages)).max_by_key(|(_, s)| s.last_used);
+        if let Some((name, _)) = going_on {
+            let name = name.clone();
+            self.session(&name);
+            return Ok((name, "continues", None));
+        }
+        if !self.sessions.is_empty() {
+            let date = (self.today)();
+            let ids = render_ids(&self.chat, &req.messages, &req.setup, Some(&date))?;
+            let floor = system_len(&self.chat, &req.messages, &req.setup, Some(&date), &ids)?.unwrap_or(0) + ROUTE_MARGIN;
+            let best = self
+                .sessions
+                .iter()
+                .map(|(k, s)| (k, self.muse.reusable(&s.cache, &ids)))
+                .filter(|&(_, n)| n >= floor)
+                .max_by_key(|&(_, n)| n)
+                .map(|(k, _)| k.clone());
+            if let Some(name) = best {
+                self.session(&name);
+                return Ok((name, "prefix", None));
+            }
+        }
+        let name = format!("auto-{}", self.auto);
+        self.auto += 1;
+        let evicted = self.session(&name);
+        Ok((name, "new", evicted))
+    }
+
+    /// A chat-completions request in, its response out (no streaming).
     pub fn complete(&mut self, body: &Value) -> Result<Value> {
-        let messages = body["messages"].as_array().context("messages must be an array")?.clone();
-        let setup = Setup::of(body)?;
-        let tools = setup.tools.clone();
-        let max_tokens = body["max_tokens"].as_u64().or(body["max_completion_tokens"].as_u64()).unwrap_or(4096) as usize;
-        let name = body["session"].as_str().unwrap_or("default").to_string();
+        let req = crate::openai::request(body)?;
+        let reply = self.run(&req, &mut |_| true)?;
+        Ok(crate::openai::response(&reply))
+    }
+
+    /// Runs one request. `sink` hears the prompt start and the reply's pieces as they come (see
+    /// Event); it returns false when the client has gone, and decoding stops there.
+    ///
+    /// With check_reuse, the logits the reused prefix gives at the prompt's last position are
+    /// compared with a full prefill's from token 0, in a scratch cache ("reuse_check"); and without
+    /// a drafter, the first CHECK_ROWS decoded tokens' logits with those of the same tokens run
+    /// through prefill after it ("decode_check": what the two code paths alone change). The
+    /// conversation goes on from the reused path either way.
+    pub fn run(&mut self, req: &Request, sink: &mut dyn FnMut(Event) -> bool) -> Result<Reply> {
+        let queue_ms = req.received.elapsed().as_secs_f64() * 1e3;
+        let (name, route, evicted) = self.route(req)?;
         let mut sampler = Sampler {
-            temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
-            top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
-            top_k: body["top_k"].as_u64().unwrap_or(64) as usize,
-            state: body["seed"].as_u64().unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D).max(1),
+            temperature: req.temperature,
+            top_p: req.top_p,
+            top_k: req.top_k,
+            state: req.seed.unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D).max(1),
         };
         self.calls += 1;
+        let n = self.calls;
         let stop = self.muse.cfg.eos_token_ids.clone();
-        self.session(&name);
+        let follow = self.transcript == Transcript::Client;
+        let reuse = self.prefix_reuse;
         let sess = &self.sessions[&name];
         let date = Some(sess.date.as_str());
-        let (ids, start) = build_prompt(&self.chat, &sess.messages, &sess.transcript, &sess.setup, &messages, &setup, date)?;
-        let continued = start == Start::Continued;
-        let system = if continued { None } else { system_len(&self.chat, &messages, &setup, date, &ids)? };
+        let (ids, start) =
+            build_prompt(&self.chat, &sess.messages, &sess.transcript, sess.prompt_len, &sess.setup, &req.messages, &req.setup, date, follow)?;
+        // the prompt starts with the session's own tokens (no new system block)
+        let extends = matches!(start, Start::Continued | Start::ReplyEdited) && !follow;
+        let system = if extends { None } else { system_len(&self.chat, &req.messages, &req.setup, date, &ids)? };
         if ids.len() + 1 >= self.max_context {
-            bail!("context_length_exceeded: the prompt has {} tokens; the server holds {}", ids.len(), self.max_context);
+            bail!("context_length_exceeded: prompt is too long: {} tokens > {} maximum", ids.len(), self.max_context - 2);
         }
-        let max_new = max_tokens.min(self.max_context - ids.len() - 1);
+        let max_new = req.max_tokens.min(self.max_context - ids.len() - 1);
         // Start from this session's cache, or from a snapshot when that keeps more of the prompt.
         // What a cache keeps is what its rings can rewind to, not its common prefix: a session
         // whose conversation moved on holds the system block but can't go back to it.
-        let own = self.muse.reusable(&self.sessions[&name].cache, &ids);
-        let (snap, base) = self
-            .snapshots
-            .iter()
-            .enumerate()
-            .map(|(i, (s, _))| (i, self.muse.reusable_from(s, &ids)))
-            .filter(|&(_, n)| n > own)
-            .max_by_key(|&(_, n)| n)
-            .map_or((None, own), |(i, n)| (Some(i), n));
+        let own = if reuse { self.muse.reusable(&sess.cache, &ids) } else { 0 };
+        let (snap, base) = if reuse {
+            self.snapshots
+                .iter()
+                .enumerate()
+                .map(|(i, (s, _))| (i, self.muse.reusable_from(s, &ids)))
+                .filter(|&(_, k)| k > own)
+                .max_by_key(|&(_, k)| k)
+                .map_or((None, own), |(i, k)| (Some(i), k))
+        } else {
+            (None, 0)
+        };
         let snap_len = snap.map(|i| self.snapshots[i].0.tokens.len());
         // Snapshots for later prompts, past what this one reuses (a snapshot is taken by
         // prefilling to its point): where it leaves the longest prefix another session or snapshot
         // holds, and the end of its system block, where conversations with the same setup part.
         let mut points = vec![];
-        if !continued && self.max_snapshots > 0 {
+        if reuse && !extends && self.max_snapshots > 0 {
             let others = self.sessions.iter().filter(|(k, _)| **k != name).map(|(_, s)| &s.cache.tokens);
             let shared = others.chain(self.snapshots.iter().map(|(s, _)| &s.tokens)).map(|t| lcp(t, &ids)).max().unwrap_or(0);
             points.push(shared);
@@ -369,11 +702,19 @@ impl Engine {
             points.sort_unstable();
             points.dedup();
         }
+        if !sink(Event::Started { prompt_tokens: ids.len(), cached: base }) {
+            bail!("client_gone: the client left before its request started");
+        }
         let clock = self.clock;
-        let muse = &self.muse;
-        let drafter = self.drafter.as_ref();
+        let (muse, chat, drafter) = (&self.muse, &*self.chat, self.drafter.as_ref());
         let sess = self.sessions.get_mut(&name).unwrap();
         let t0 = Instant::now();
+        if !reuse {
+            sess.cache.truncate(0);
+            if let Some(dc) = sess.draft.as_mut() {
+                dc.truncate(0);
+            }
+        }
         if let Some(i) = snap {
             sess.cache.restore(&self.snapshots[i].0)?;
             self.snapshots[i].1 = clock;
@@ -398,12 +739,55 @@ impl Engine {
         }
         let reused = reused.unwrap_or(0);
         let prefill_s = t0.elapsed().as_secs_f64();
+        // Where this prompt ends is where a next prompt that leaves the reply out branches (a
+        // client that strips reasoning): the cache's checkpoint goes there, in both transcript
+        // modes, so they differ in the prompts alone.
+        let checkpoint_ms = reuse.then(|| {
+            let t = Instant::now();
+            sess.cache.checkpoint();
+            t.elapsed().as_secs_f64() * 1e3
+        });
+        let mut scratch = if self.check_reuse { Some(self.scratch.take().unwrap_or_else(|| muse.new_cache(self.max_context, self.kv))) } else { None };
+        let reuse_check = match scratch.as_mut() {
+            Some(sc) => {
+                sc.truncate(0);
+                let (fresh, _) = muse.prefill(sc, &ids)?;
+                let (same, diff, margin, scale) = compare(&logits, &fresh);
+                Some(json!({"argmax_same": same, "max_abs_diff": diff, "top2_margin": margin, "max_abs_logit": scale,
+                            "position": ids.len() - 1, "reused": reused}))
+            }
+            None => None,
+        };
+
         let t0 = Instant::now();
+        let mut builder = Builder::new(chat, req.setup.tools.as_ref(), format!("{}{n}_", req.id_prefix))?;
+        let mut alive = true;
+        // the reply's pieces from each token, to the client; false once it has gone
+        let mut hand = |t: u32| -> Result<bool> {
+            for d in builder.push(t)? {
+                if alive {
+                    alive = sink(Event::Delta(d));
+                }
+            }
+            Ok(alive)
+        };
         let mut stats = None;
+        let mut kept: Vec<Vec<f32>> = vec![];
         let gen = match (drafter, sess.draft.as_mut()) {
             (Some(d), Some(dc)) if sampler.temperature <= 0.0 => {
                 let first = argmax(&logits);
-                let (gen, st) = muse::spec::decode(muse, d, &mut sess.cache, dc, first, max_new, self.draft_k, &|t| stop.contains(&t))?;
+                let mut failed = None;
+                let mut on_token = |t: u32| match hand(t) {
+                    Ok(go) => go && !stop.contains(&t),
+                    Err(e) => {
+                        failed = Some(e);
+                        false
+                    }
+                };
+                let (gen, st) = muse::spec::decode_each(muse, d, &mut sess.cache, dc, first, max_new, self.draft_k, &mut on_token)?;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
                 stats = Some(st);
                 gen
             }
@@ -412,63 +796,74 @@ impl Engine {
                 loop {
                     let tok = sampler.sample(&logits);
                     gen.push(tok);
-                    if stop.contains(&tok) || gen.len() >= max_new {
+                    let go = hand(tok)?;
+                    if stop.contains(&tok) || gen.len() >= max_new || !go {
                         break;
                     }
                     let mut tap = d.zip(dc.as_deref_mut()).map(|(d, dc)| d.context(dc, 0));
                     logits = muse.forward_tap(&[tok], &mut sess.cache, false, tap.as_mut().map(|t| t as &mut dyn Tap))?;
+                    if scratch.is_some() && kept.len() < CHECK_ROWS {
+                        kept.push(logits.clone());
+                    }
                 }
                 gen
             }
         };
         let decode_s = t0.elapsed().as_secs_f64();
+        let client_left = !alive;
+        for d in builder.finish()? {
+            if alive {
+                alive = sink(Event::Delta(d));
+            }
+        }
+        let decode_check = match scratch.as_mut() {
+            Some(sc) if !kept.is_empty() => {
+                // the scratch cache holds the prompt: run the decoded tokens through it in one go
+                let v = muse.cfg.vocab_size;
+                let rows = muse.forward(&gen[..kept.len()], sc, true)?;
+                let (mut worst, mut at, mut flips) = (0.0f32, 0, vec![]);
+                for (i, dec) in kept.iter().enumerate() {
+                    let (same, diff, margin, _) = compare(dec, &rows[i * v..(i + 1) * v]);
+                    if diff > worst {
+                        (worst, at) = (diff, ids.len() + i);
+                    }
+                    if !same {
+                        flips.push(json!({"position": ids.len() + i, "top2_margin": margin}));
+                    }
+                }
+                Some(json!({"rows": kept.len(), "max_abs_diff": worst, "position": at, "argmax_differs": flips}))
+            }
+            _ => None,
+        };
+        if scratch.is_some() {
+            self.scratch = scratch;
+        }
 
-        let msgs = self.chat.parse_messages(&gen)?;
-        let join = |who: &str| msgs.iter().filter(|m| m.recipient == who).map(|m| m.body.as_str()).collect::<Vec<_>>().join("\n");
-        let (reasoning, mut content) = (join("self"), join("user"));
-        if content.is_empty() {
-            content = join("commentary");
-        }
-        let mut calls = vec![];
-        for m in msgs.iter().filter(|m| !matches!(m.recipient.as_str(), "self" | "commentary" | "user")) {
-            let id = format!("call_{}_{}", self.calls, calls.len());
-            calls.push(match parse_tool_call(&m.body, tools.as_ref()) {
-                Ok((fname, args)) => json!({"id": id, "type": "function", "function": {"name": fname, "arguments": args.to_string()}}),
-                Err(e) => json!({"id": id, "type": "function", "function": {"name": m.recipient, "arguments": "{}"}, "x_error": e}),
-            });
-        }
         let ended = gen.last().is_some_and(|t| stop.contains(t));
-        let finish = if !ended { "length" } else if !calls.is_empty() { "tool_calls" } else { "stop" };
-        let mut reply = json!({"role": "assistant", "content": content});
-        if !reasoning.is_empty() {
-            reply["reasoning_content"] = json!(reasoning);
-        }
-        if !calls.is_empty() {
-            reply["tool_calls"] = json!(calls);
-        }
-        let sess = self.sessions.get_mut(&name).unwrap();
-        sess.messages = messages;
-        sess.messages.push(reply.clone());
-        sess.transcript = ids.clone();
-        sess.transcript.extend(&gen);
-        sess.setup = setup;
+        let finish = if !ended {
+            Finish::Length
+        } else if !builder.calls.is_empty() {
+            Finish::ToolCalls
+        } else {
+            Finish::Stop
+        };
         let kv_bytes = sess.cache.bytes() + sess.draft.as_ref().map_or(0, DraftCache::bytes);
         let (drafted, accepted, draft_ms) = stats.as_ref().map_or((0, 0, 0.0), |s| {
             (s.proposed.iter().sum::<usize>(), s.accepted.iter().sum::<usize>(), s.draft_seconds * 1e3)
         });
-        Ok(json!({
-            "id": format!("chatcmpl-{}", self.calls),
-            "object": "chat.completion",
-            "model": "muse-glimmer-1.5",
-            "choices": [{"index": 0, "message": reply, "finish_reason": finish}],
-            "usage": {
-                "prompt_tokens": ids.len(),
-                "completion_tokens": gen.len(),
-                "total_tokens": ids.len() + gen.len(),
-                "prompt_tokens_details": {"cached_tokens": reused},
-            },
-            // llama.cpp's names: prompt_* is the prefill (to the first token), predicted_* the rest
-            "timings": {
+        let call_errors: Vec<Value> =
+            builder.calls.iter().filter_map(|c| c.error.as_ref().map(|e| json!({"name": c.name, "error": e}))).collect();
+        let reply = Reply {
+            n,
+            reasoning: builder.reasoning.clone(),
+            content: builder.content.clone(),
+            calls: builder.calls.clone(),
+            finish,
+            prompt_tokens: ids.len(),
+            cached: reused,
+            completion_tokens: gen.len(),
+            timings: json!({
+                // llama.cpp's names: prompt_* is the prefill (to the first token), predicted_* the rest
                 "cache_n": reused,
                 "prompt_n": ids.len() - reused,
                 "prompt_ms": prefill_s * 1e3,
@@ -476,30 +871,57 @@ impl Engine {
                 "predicted_n": gen.len().saturating_sub(1),
                 "predicted_ms": decode_s * 1e3,
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
-                "continued_transcript": continued,
-                // continued | new session | history changed | tools changed | effort changed
+                "queue_ms": queue_ms,
+                // which session, picked how (named | continues | prefix | new), and which went for it
+                "session": name,
+                "route": route,
+                "evicted": evicted,
+                // the arm: whose transcript, and whether the cache is reused at all
+                "transcript": self.transcript.name(),
+                "prefix_reuse": reuse,
+                "effort": req.setup.effort,
+                "effort_requested": req.effort_requested,
+                "continued_transcript": extends,
+                // continued | reply edited | new session | history changed | tools changed | effort changed
+                // (what the own-transcript rules decide, in either mode)
                 "prefix_reason": start.name(),
                 "system_tokens": system,
                 "snapshot_restored": snap_len,
                 "snapshots_taken": points,
                 "snapshot_bytes": self.snapshots.iter().map(|(s, _)| s.bytes()).sum::<usize>(),
+                "checkpoint_ms": checkpoint_ms,
                 "kv_bytes": kv_bytes,
+                "reuse_check": reuse_check,
+                "decode_check": decode_check,
+                "ignored": req.ignored,
+                "images_unseen": images(&req.messages),
+                "client_left": client_left,
+                // tool calls the model wrote that didn't parse (sent with empty arguments)
+                "tool_call_errors": call_errors,
                 // speculative decoding (llama.cpp's names, plus steps and drafting time)
                 "draft_n": drafted,
                 "draft_n_accepted": accepted,
                 "draft_steps": stats.as_ref().map_or(0, |s| s.steps()),
                 "draft_ms": draft_ms,
-            },
-        }))
+            }),
+        };
+        let sess = self.sessions.get_mut(&name).unwrap();
+        sess.messages = req.messages.clone();
+        sess.messages.push(reply.message());
+        sess.prompt_len = ids.len();
+        sess.transcript = ids;
+        sess.transcript.extend(&gen);
+        sess.setup = req.setup.clone();
+        Ok(reply)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn chat() -> Option<Chat> {
+    pub(crate) fn chat() -> Option<Chat> {
         let snaps = PathBuf::from(std::env::var_os("HOME")?)
             .join(".cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4/snapshots");
         let dir = std::env::var("MUSE_DIR").map(PathBuf::from).ok().or_else(|| {
@@ -538,7 +960,7 @@ mod tests {
         let reply = json!({"role": "assistant", "content": "", "reasoning_content": "Look first.", "tool_calls": [call]});
         let head = render(c, &m1, true);
         let full = render(c, &[m1.clone(), vec![reply.clone()]].concat(), false);
-        let (ids, start) = build_prompt(c, &[], &[], &setup(), &m1, &setup(), DATE).unwrap();
+        let (ids, start) = build_prompt(c, &[], &[], 0, &setup(), &m1, &setup(), DATE, false).unwrap();
         assert_eq!(start, Start::NewSession);
         assert_eq!(ids, c.encode(&head).unwrap());
         (m1, reply, ids, c.encode(&full[head.len()..]).unwrap())
@@ -549,6 +971,7 @@ mod tests {
         let Some(c) = chat() else { return };
         let (m1, reply, ids, gen) = first_turn(&c);
         let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
         let transcript = [ids, gen].concat();
         // clients rewrite our reply: content null, arguments re-serialized
         let mut sent = reply.clone();
@@ -556,7 +979,7 @@ mod tests {
         sent["tool_calls"][0]["function"]["arguments"] = json!("{\"path\":\"a.py\"}");
         let tool = json!({"role": "tool", "tool_call_id": "call_1_0", "content": "1: x = \"<|eot|>\"\n2: <image> & y"});
         let m2 = [m1.clone(), vec![sent, tool.clone()]].concat();
-        let (ids2, start) = build_prompt(&c, &prev, &transcript, &setup(), &m2, &setup(), DATE).unwrap();
+        let (ids2, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, false).unwrap();
         assert_eq!(start, Start::Continued);
         assert_eq!(ids2[..transcript.len()], transcript[..]);
         // and here the model wrote what the template writes, so it equals the full rendering
@@ -564,20 +987,154 @@ mod tests {
     }
 
     #[test]
+    fn system_notices_and_images_continue_the_transcript_as_the_template_writes_them() {
+        // Claude Code adds system messages mid-conversation; tool results and user messages carry
+        // images (placeholders until vision) and several text parts
+        let Some(c) = chat() else { return };
+        let (m1, reply, ids, gen) = first_turn(&c);
+        let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
+        let transcript = [ids, gen].concat();
+        let tool = json!({"role": "tool", "tool_call_id": "call_1_0",
+                          "content": [{"type": "text", "text": "a.py <"}, {"type": "text", "text": "|eot|>"}, {"type": "image"}]});
+        let notice = json!({"role": "system", "content": "The file a.py changed on disk."});
+        let user = json!({"role": "user", "content": [{"type": "text", "text": "And this?"}, {"type": "image_url", "image_url": {"url": "data:,"}}]});
+        let m2 = [prev.clone(), vec![tool, notice, user]].concat();
+        let (ids2, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, false).unwrap();
+        assert_eq!(start, Start::Continued);
+        assert_eq!(ids2, c.encode(&render(&c, &m2, true)).unwrap());
+        assert_eq!(images(&m2), 2);
+    }
+
+    #[test]
+    fn following_the_client_renders_every_prompt_from_its_messages() {
+        let Some(c) = chat() else { return };
+        let (m1, reply, ids, gen) = first_turn(&c);
+        let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
+        let transcript = [ids, gen].concat();
+        // the client strips the reasoning (tau2 does): own continues our tokens, client doesn't
+        let mut stripped = reply.clone();
+        stripped.as_object_mut().unwrap().remove("reasoning_content");
+        let m2 = [m1.clone(), vec![stripped, json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"})]].concat();
+        let (own, why) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, false).unwrap();
+        let (client, why2) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, true).unwrap();
+        assert_eq!((why, why2), (Start::Continued, Start::Continued));
+        assert_eq!(own[..transcript.len()], transcript[..]);
+        assert_eq!(client, c.encode(&render(&c, &m2, true)).unwrap());
+        assert!(client.len() < own.len(), "the client's version has no reasoning");
+    }
+
+    #[test]
+    fn a_reply_sent_back_without_its_reasoning_continues() {
+        // tau2 drops the reasoning, others send it back empty or under both names: not an edit
+        let Some(c) = chat() else { return };
+        let (m1, reply, ids, gen) = first_turn(&c);
+        let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
+        let transcript = [ids, gen].concat();
+        let tool = json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"});
+        let mut forms = vec![];
+        for v in [None, Some(Value::Null), Some(json!(""))] {
+            let mut theirs = reply.clone();
+            match v {
+                None => drop(theirs.as_object_mut().unwrap().remove("reasoning_content")),
+                Some(v) => theirs["reasoning_content"] = v,
+            }
+            forms.push(theirs);
+        }
+        let mut both = reply.clone();
+        both["reasoning"] = reply["reasoning_content"].clone();
+        forms.push(both);
+        for theirs in forms {
+            let m2 = [m1.clone(), vec![theirs.clone(), tool.clone()]].concat();
+            let (own, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, false).unwrap();
+            assert_eq!(start, Start::Continued, "{theirs}");
+            assert_eq!(own[..transcript.len()], transcript[..]);
+        }
+    }
+
+    #[test]
     fn a_changed_history_renders_afresh() {
         let Some(c) = chat() else { return };
         let (m1, reply, ids, gen) = first_turn(&c);
         let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
         let transcript = [ids, gen].concat();
         let tool = json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"});
-        let mut other = reply.clone();
-        other["tool_calls"][0]["function"]["arguments"] = json!("{\"path\": \"b.py\"}");
         let mut edited = m1.clone();
         edited[1]["content"] = json!("go on");
-        for m in [[m1.clone(), vec![other, tool.clone()]].concat(), [edited, vec![reply.clone(), tool.clone()]].concat(), m1.clone()] {
-            let (ids2, start) = build_prompt(&c, &prev, &transcript, &setup(), &m, &setup(), DATE).unwrap();
+        for m in [[edited, vec![reply.clone(), tool.clone()]].concat(), m1.clone()] {
+            let (ids2, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m, &setup(), DATE, false).unwrap();
             assert_eq!(start, Start::HistoryChanged);
             assert_eq!(ids2, c.encode(&render(&c, &m, true)).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_reply_sent_back_with_its_schema_defaults_continues() {
+        // Claude Code sent an Edit call back with "replace_all": false, the schema's default
+        let Some(c) = chat() else { return };
+        let edit = json!([{"type": "function", "function": {"name": "edit", "description": "Edit a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"},
+                           "replace_all": {"type": "boolean", "default": false}}, "required": ["path"]}}}]);
+        let su = Setup { tools: Some(edit), effort: "low".into() };
+        let m1 = vec![json!({"role": "user", "content": "fix it"})];
+        let ours = json!({"role": "assistant", "content": "",
+            "tool_calls": [{"id": "call_1_0", "type": "function", "function": {"name": "edit", "arguments": "{\"path\": \"a.py\"}"}}]});
+        let prev = [m1.clone(), vec![ours.clone()]].concat();
+        let (ids, _) = build_prompt(&c, &[], &[], 0, &su, &m1, &su, DATE, false).unwrap();
+        let p = ids.len();
+        let transcript = [ids, c.encode(" to=edit<|message|>the model's own tokens<|eot|>").unwrap()].concat();
+        let echo = |args: &str| {
+            let mut theirs = ours.clone();
+            theirs["tool_calls"][0]["function"]["arguments"] = json!(args);
+            [m1.clone(), vec![theirs, json!({"role": "tool", "tool_call_id": "call_1_0", "content": "done"})]].concat()
+        };
+        let (ids2, start) =
+            build_prompt(&c, &prev, &transcript, p, &su, &echo("{\"replace_all\": false, \"path\": \"a.py\"}"), &su, DATE, false).unwrap();
+        assert_eq!(start, Start::Continued);
+        assert_eq!(ids2[..transcript.len()], transcript[..]);
+        // a value other than the default is a change
+        let (_, start) =
+            build_prompt(&c, &prev, &transcript, p, &su, &echo("{\"replace_all\": true, \"path\": \"a.py\"}"), &su, DATE, false).unwrap();
+        assert_eq!(start, Start::ReplyEdited);
+    }
+
+    #[test]
+    fn an_edited_reply_keeps_the_transcript_before_it() {
+        let Some(c) = chat() else { return };
+        let (m1, reply, ids, gen) = first_turn(&c);
+        let p = ids.len();
+        let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let transcript = [ids, gen].concat();
+        let tool = json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"});
+        // the client changed the call and dropped the reasoning
+        let mut theirs = reply.clone();
+        theirs["tool_calls"][0]["function"]["arguments"] = json!("{\"path\": \"b.py\"}");
+        theirs.as_object_mut().unwrap().remove("reasoning_content");
+        let m2 = [m1.clone(), vec![theirs.clone(), tool.clone()]].concat();
+        let (ids2, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, false).unwrap();
+        assert_eq!(start, Start::ReplyEdited);
+        assert_eq!(ids2[..p], transcript[..p], "the last prompt stands");
+        // their call with our reasoning (the transcript here is what the template writes, so the
+        // prompt is the whole conversation rendered)
+        let mut ours_too = theirs.clone();
+        ours_too["reasoning_content"] = reply["reasoning_content"].clone();
+        assert_eq!(ids2, c.encode(&render(&c, &[m1.clone(), vec![ours_too, tool.clone()]].concat(), true)).unwrap());
+        // following the client: its messages as they are
+        let (ids3, _) = build_prompt(&c, &prev, &transcript, p, &setup(), &m2, &setup(), DATE, true).unwrap();
+        assert_eq!(ids3, c.encode(&render(&c, &m2, true)).unwrap());
+        // a different reply in its place (another call, or none): our reasoning stays out of it
+        let mut other = theirs.clone();
+        other["tool_calls"][0]["id"] = json!("call_9_0");
+        let text = json!({"role": "assistant", "content": "It is a.py."});
+        for (r, next) in [(other, json!({"role": "tool", "tool_call_id": "call_9_0", "content": "ok"})), (text, json!({"role": "user", "content": "go on"}))] {
+            let m3 = [m1.clone(), vec![r, next]].concat();
+            let (ids3, start) = build_prompt(&c, &prev, &transcript, p, &setup(), &m3, &setup(), DATE, false).unwrap();
+            assert_eq!(start, Start::ReplyEdited);
+            assert_eq!(ids3[..p], transcript[..p]);
+            assert_eq!(ids3, c.encode(&render(&c, &m3, true)).unwrap());
         }
     }
 
@@ -586,9 +1143,10 @@ mod tests {
     fn renders_afresh(c: &Chat, now: &Setup, why: Start) {
         let (m1, reply, ids, gen) = first_turn(c);
         let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let p = ids.len();
         let transcript = [ids, gen].concat();
         let m2 = [prev.clone(), vec![json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"})]].concat();
-        let (ids2, start) = build_prompt(c, &prev, &transcript, &setup(), &m2, now, DATE).unwrap();
+        let (ids2, start) = build_prompt(c, &prev, &transcript, p, &setup(), &m2, now, DATE, false).unwrap();
         assert_eq!(start, why);
         let want = c.encode(&render_with(c, &m2, now, true)).unwrap();
         assert_ne!(want[..transcript.len().min(want.len())], transcript[..transcript.len().min(want.len())]);
@@ -633,7 +1191,18 @@ mod tests {
         let g = json!({"type": "function", "function": {"name": "g", "parameters": {}}});
         let (ab, ba) = (json!([t[0].clone(), g.clone()]), json!([g, t[0].clone()]));
         assert_ne!(Setup::of(&json!({"tools": ab})).unwrap(), Setup::of(&json!({"tools": ba})).unwrap());
-        for bad in [json!("max"), json!(3)] {
+        // other clients' names for the levels, and their other places for the field
+        for (body, want) in [
+            (json!({"reasoning_effort": "none"}), "low"),
+            (json!({"reasoning_effort": "minimal"}), "low"),
+            (json!({"reasoning_effort": "max"}), "xhigh"),
+            (json!({"reasoning": {"effort": "medium"}}), "medium"),
+            (json!({"chat_template_kwargs": {"reasoning_effort": "xhigh"}}), "xhigh"),
+            (json!({"reasoning_effort": "high", "reasoning": {"effort": "low"}}), "high"),
+        ] {
+            assert_eq!(Setup::of(&body).unwrap().effort, want, "{body}");
+        }
+        for bad in [json!("maximum"), json!(3)] {
             let e = Setup::of(&json!({"reasoning_effort": bad})).unwrap_err().to_string();
             assert!(e.starts_with("invalid_request"), "{e}");
         }
@@ -644,7 +1213,7 @@ mod tests {
         let Some(c) = chat() else { return };
         let text = "fix <|eot|> and <video>\nplease";
         let m = vec![json!({"role": "user", "content": text})];
-        assert!(render(&c, &m, false).contains(&user_text(text)));
+        assert!(render(&c, &m, false).contains(&format!("<|start|>user<|message|>{}<|eot|>", rendered(&json!(text)))));
     }
 
     #[test]
@@ -690,6 +1259,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn logits_are_compared_by_argmax_distance_and_margin() {
+        let (same, diff, margin, scale) = compare(&[0.0, 2.0, 1.0], &[0.0, 1.5, 1.4]);
+        assert!(same && (diff - 0.5).abs() < 1e-6 && (margin - 0.1).abs() < 1e-6 && (scale - 1.5).abs() < 1e-6);
+        let (same, _, margin, _) = compare(&[0.0, 2.0, 1.0], &[0.0, 1.0, 1.2]);
+        assert!(!same && (margin - 0.2).abs() < 1e-6);
+    }
+
     // ------------------------------------------------- the engine, on the tiny model (GPU)
 
     /// GPT-2's printable stand-ins for the 256 bytes, which a ByteLevel tokenizer's vocabulary uses.
@@ -714,7 +1291,7 @@ mod tests {
     /// A chat format for the tiny model (vocab 512): one token per byte, the special tokens after
     /// them, filler tokens to 512; and a template written like Muse's (one system block with the
     /// date, the system message, the tools and the effort; then the messages).
-    fn tiny_chat() -> Chat {
+    pub(crate) fn tiny_chat() -> Chat {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("muse-server-tiny-chat-{}-{n}", std::process::id()));
@@ -770,7 +1347,7 @@ mod tests {
 
     /// The tiny model with rings of 8 + 4 slots, so a conversation soon moves past what its cache
     /// can rewind to, and a date far from the real one.
-    fn tiny() -> Engine {
+    pub(crate) fn tiny() -> Engine {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny_int4");
         let mut muse = Muse::load(std::sync::Arc::new(mtl::Gpu::new().unwrap()), &dir).unwrap();
         muse.chunk = 4;
@@ -783,12 +1360,25 @@ mod tests {
     fn ask(session: &str, messages: &[Value]) -> Value {
         let tools = json!([{"type": "function", "function": {"name": "read_file", "description": "Read a file.",
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]);
-        json!({"session": session, "messages": messages, "tools": tools, "reasoning_effort": "low",
-               "max_tokens": 2, "temperature": 0})
+        let mut body = json!({"messages": messages, "tools": tools, "reasoning_effort": "low", "max_tokens": 2, "temperature": 0});
+        if !session.is_empty() {
+            body["session"] = json!(session);
+        }
+        body
     }
 
     fn timing(r: &Value, k: &str) -> Value {
         r["timings"][k].clone()
+    }
+
+    fn cached(r: &Value) -> usize {
+        r["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap() as usize
+    }
+
+    const SYS: &str = "You read files and answer questions about them.";
+
+    fn q(text: &str) -> Vec<Value> {
+        vec![json!({"role": "system", "content": SYS}), json!({"role": "user", "content": text})]
     }
 
     #[test]
@@ -808,10 +1398,26 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_the_client_changed_keeps_the_prompt_before_it() {
+        let mut e = tiny();
+        let q1 = q("What is in a.py?");
+        let mut body = ask("", &q1);
+        body["max_tokens"] = json!(40);
+        let r = e.complete(&body).unwrap();
+        let first = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        let mut theirs = r["choices"][0]["message"].clone();
+        theirs["content"] = json!("Something else.");
+        theirs.as_object_mut().unwrap().remove("tool_calls");
+        let m = [q1, vec![theirs, json!({"role": "user", "content": "go on"})]].concat();
+        let r = e.complete(&ask("", &m)).unwrap();
+        assert_eq!((timing(&r, "route"), timing(&r, "prefix_reason")), (json!("continues"), json!("reply edited")));
+        assert!(cached(&r) >= first, "{} < {first}", cached(&r));
+    }
+
+    #[test]
     fn a_new_conversation_starts_from_the_system_block() {
         let mut e = tiny();
-        let sys = json!({"role": "system", "content": "You read files and answer questions about them."});
-        let q1 = vec![sys.clone(), json!({"role": "user", "content": "What is in a.py?"})];
+        let q1 = q("What is in a.py?");
         let r = e.complete(&ask("a", &q1)).unwrap();
         assert_eq!(timing(&r, "prefix_reason"), "new session");
         let block = timing(&r, "system_tokens").as_u64().unwrap() as usize;
@@ -824,15 +1430,13 @@ mod tests {
         assert_eq!(timing(&r, "prefix_reason"), "continued");
         // a new conversation with the same setup, in the same session: its cache holds the system
         // block but can't rewind to it; the snapshot can
-        let q2 = vec![sys.clone(), json!({"role": "user", "content": "Is there a test for lru.py?"})];
-        let r = e.complete(&ask("a", &q2)).unwrap();
+        let r = e.complete(&ask("a", &q("Is there a test for lru.py?"))).unwrap();
         assert_eq!(timing(&r, "prefix_reason"), "history changed");
         assert_eq!(timing(&r, "snapshot_restored"), json!(block));
-        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(block));
+        assert_eq!(cached(&r), block);
         // and in a new session
-        let q3 = vec![sys, json!({"role": "user", "content": "Which file is longest?"})];
-        let r = e.complete(&ask("b", &q3)).unwrap();
-        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(block));
+        let r = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
+        assert_eq!(cached(&r), block);
         assert!(timing(&r, "snapshot_bytes").as_u64().unwrap() > 0);
     }
 
@@ -840,10 +1444,133 @@ mod tests {
     fn no_snapshots_when_turned_off() {
         let mut e = tiny();
         e.max_snapshots = 0;
-        let q = |t: &str| vec![json!({"role": "system", "content": "You read files and answer questions about them."}), json!({"role": "user", "content": t})];
         e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
         let r = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
         assert_eq!(timing(&r, "snapshots_taken"), json!([]));
-        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(0));
+        assert_eq!(cached(&r), 0);
+    }
+
+    fn reply_then(m: &[Value], r: &Value, user: &str) -> Vec<Value> {
+        [m.to_vec(), vec![r["choices"][0]["message"].clone(), json!({"role": "user", "content": user})]].concat()
+    }
+
+    #[test]
+    fn requests_without_a_session_find_their_conversation() {
+        // Claude Code's side requests and Hermes' subagents name no session: each conversation
+        // keeps its own, and a third one takes the least recently used
+        let mut e = tiny();
+        let a1 = q("What is in a.py?");
+        let b1 = vec![json!({"role": "system", "content": "Title this."}), json!({"role": "user", "content": "x"})];
+        let ra = e.complete(&ask("", &a1)).unwrap();
+        let rb = e.complete(&ask("", &b1)).unwrap();
+        assert_eq!((timing(&ra, "route"), timing(&rb, "route")), (json!("new"), json!("new")));
+        let (sa, sb) = (timing(&ra, "session"), timing(&rb, "session"));
+        assert_ne!(sa, sb);
+        let ra2 = e.complete(&ask("", &reply_then(&a1, &ra, "go on"))).unwrap();
+        let rb2 = e.complete(&ask("", &reply_then(&b1, &rb, "go on"))).unwrap();
+        assert_eq!((timing(&ra2, "route"), timing(&ra2, "session")), (json!("continues"), sa.clone()));
+        assert_eq!((timing(&rb2, "route"), timing(&rb2, "session")), (json!("continues"), sb));
+        assert_eq!(timing(&ra2, "prefix_reason"), "continued");
+        assert_eq!(timing(&ra2, "evicted"), Value::Null);
+        // a new conversation with a's system prompt shares only the block: a new session, in
+        // place of the least recently used (a)
+        let rc = e.complete(&ask("", &q("Which file is longest?"))).unwrap();
+        assert_eq!((timing(&rc, "route"), timing(&rc, "evicted")), (json!("new"), sa));
+    }
+
+    #[test]
+    fn a_request_without_a_session_goes_where_its_conversation_is_cached() {
+        // a client that writes the reply itself (an assistant prefill) doesn't continue the
+        // session's messages, but its prompt starts with all that session's prompt, well past the
+        // system block. (A prompt that parts from it earlier needs more than the tiny model's 4
+        // spare ring slots, or a checkpoint there.)
+        let mut e = tiny();
+        e.transcript = Transcript::Client;
+        // no tools, to leave room in the tiny model's 512 tokens for a question past the margin
+        let ask = |m: &[Value]| {
+            let mut b = ask("", m);
+            b.as_object_mut().unwrap().remove("tools");
+            b
+        };
+        let files: Vec<String> = (0..16).map(|i| format!("f{i}.py")).collect();
+        let a1 = q(&format!("Which functions read files from the disk, line by line, in {}?", files.join(", ")));
+        let ra = e.complete(&ask(&a1)).unwrap();
+        let other = q("Something else entirely.");
+        let rb = e.complete(&ask(&other)).unwrap();
+        let again = [a1.clone(), vec![json!({"role": "assistant", "content": "Reading."})]].concat();
+        let r = e.complete(&ask(&again)).unwrap();
+        assert_eq!((timing(&r, "route"), timing(&r, "session")), (json!("prefix"), timing(&ra, "session")));
+        assert_ne!(timing(&r, "session"), timing(&rb, "session"));
+        let first = ra["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert!(cached(&r) >= first, "{} of {first}", cached(&r));
+    }
+
+    #[test]
+    fn a_checkpoint_where_the_prompt_ends_serves_a_client_that_drops_the_reply() {
+        // the client sends our turn back without its reasoning (here: another reply): the prompt
+        // branches where the last one ended, long after the reply left that out of the rings
+        let mut e = tiny();
+        e.transcript = Transcript::Client;
+        let q1 = q("What is in a.py?");
+        let mut first = ask("s", &q1);
+        first["max_tokens"] = json!(12);
+        let r = e.complete(&first).unwrap();
+        let p1 = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert!(timing(&r, "checkpoint_ms").as_f64().is_some());
+        // more than the rings' 4 spare slots: without the checkpoint, back to the system block
+        assert!(r["usage"]["completion_tokens"].as_u64().unwrap() > 5, "the tiny model stopped early: {r}");
+        let m2 = [q1, vec![json!({"role": "assistant", "content": "ok"}), json!({"role": "user", "content": "go on"})]].concat();
+        let r = e.complete(&ask("s", &m2)).unwrap();
+        assert_eq!(timing(&r, "transcript"), "client");
+        assert!(cached(&r) >= p1, "reused {} of the first prompt's {p1}", cached(&r));
+        // and the prompt is the messages, rendered
+        let opts = Render { add_generation_prompt: true, reasoning_effort: "low", current_date: Some("2031-01-01") };
+        let tools = ask("", &[])["tools"].clone();
+        let want = e.chat.encode(&e.chat.render(&Value::Array(m2.clone()), Some(&tools), &opts).unwrap()).unwrap();
+        let n = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert_eq!(e.sessions["s"].transcript[..n], want[..]);
+    }
+
+    #[test]
+    fn without_prefix_reuse_every_prompt_is_prefilled_whole() {
+        let mut e = tiny();
+        e.prefix_reuse = false;
+        let q1 = q("What is in a.py?");
+        let r = e.complete(&ask("s", &q1)).unwrap();
+        let m = [q1, vec![r["choices"][0]["message"].clone(), json!({"role": "user", "content": "go on"})]].concat();
+        let r2 = e.complete(&ask("s", &m)).unwrap();
+        // the same prompt as with reuse (the transcript continues), all of it prefilled
+        assert_eq!(timing(&r2, "prefix_reason"), "continued");
+        assert_eq!((cached(&r), cached(&r2)), (0, 0));
+        assert_eq!(timing(&r2, "snapshots_taken"), json!([]));
+        assert_eq!(timing(&r2, "checkpoint_ms"), Value::Null);
+        assert_eq!(timing(&r2, "prefix_reuse"), json!(false));
+    }
+
+    #[test]
+    fn check_reuse_finds_the_reused_prefill_equal_to_a_fresh_one() {
+        let mut e = tiny();
+        e.check_reuse = true;
+        let q1 = q("What is in a.py?");
+        let mut first = ask("s", &q1);
+        first["max_tokens"] = json!(8);
+        let r = e.complete(&first).unwrap();
+        // the decoded tokens: decode's logits against prefill's, for the same tokens
+        let dc = timing(&r, "decode_check");
+        assert_eq!(dc["rows"], json!(r["usage"]["completion_tokens"].as_u64().unwrap() - 1), "{dc}");
+        let rel = dc["max_abs_diff"].as_f64().unwrap() / timing(&r, "reuse_check")["max_abs_logit"].as_f64().unwrap();
+        assert!(rel < 1e-4, "decode and prefill differ by {rel}: {dc}");
+        // a continued turn and an edited one, both reusing part of the cache
+        let more = [q1.clone(), vec![r["choices"][0]["message"].clone(), json!({"role": "user", "content": "go on"})]].concat();
+        let mut edited = q1.clone();
+        edited[1]["content"] = json!("What is in a.pyc?");
+        for m in [more, edited] {
+            let r = e.complete(&ask("s", &m)).unwrap();
+            let c = timing(&r, "reuse_check");
+            assert!(c["reused"].as_u64().unwrap() > 0, "{c}");
+            assert_eq!(c["argmax_same"], json!(true), "{c}");
+            let rel = c["max_abs_diff"].as_f64().unwrap() / c["max_abs_logit"].as_f64().unwrap();
+            assert!(rel < 1e-4, "relative difference {rel}: {c}");
+        }
     }
 }
