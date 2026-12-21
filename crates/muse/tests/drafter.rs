@@ -504,3 +504,38 @@ fn an_observer_sees_every_sampled_step_and_changes_no_token() {
         }
     }
 }
+
+#[test]
+fn split_attention_drafts_the_same_tokens() {
+    // Drafter::attn_split runs the block's attention as dattn_split (tests/dattn.rs), dattn up to
+    // float32 rounding: on both reference anchors, with the drafter's ring wrapped (chunk 4) or
+    // not, the block's hidden states agree to 1e-5 and the drafts are the same (Python's); then
+    // speculative decoding drafts alike at every step, so the same drafts are accepted
+    let r = reference();
+    for chunk in [512, 4] {
+        let (m, mut d) = load(chunk);
+        for (anchor, n, _, drafts) in &r.anchors {
+            let dc = prefill(&m, &d, &r.context[..*n], 0);
+            let mut run = |split: bool| {
+                d.attn_split = split;
+                (d.hidden(&m, &dc, *anchor, *n).unwrap(), d.propose(&m, &dc, *anchor, *n, 7).unwrap())
+            };
+            let ((hidden, drafts_plain), (hidden_split, drafts_split)) = (run(false), run(true));
+            let e = rel_err(&hidden_split, &hidden);
+            assert!(e <= 1e-5, "chunk {chunk}, anchor at {n}: relative error {e}");
+            assert_eq!(drafts_split, drafts_plain, "chunk {chunk}, anchor at {n}");
+            assert_eq!(&drafts_split, drafts, "chunk {chunk}, anchor at {n}: Python's drafts");
+        }
+        let decode_with = |d: &Drafter| {
+            let mut cache = m.new_cache(64, KvType::F32);
+            let mut dc = d.new_cache();
+            let (tokens, _, stats) = generate(&m, d, &mut cache, &mut dc, &r.prompt, r.greedy.len(), 7, &|_| false).unwrap();
+            (tokens, stats.proposed, stats.accepted)
+        };
+        d.attn_split = false;
+        let plain = decode_with(&d);
+        d.attn_split = true;
+        assert_eq!(decode_with(&d), plain, "chunk {chunk}: tokens, proposed and accepted drafts per step");
+        assert_eq!(plain.0, r.greedy, "chunk {chunk}");
+    }
+}

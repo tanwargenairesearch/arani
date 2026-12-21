@@ -25,6 +25,8 @@
 //! ids) with the drafter reading them, as spec::generate's prefill reads a long prompt's last
 //! window. A context under the window is prefilled whole.
 //! MUSE_FUSE_QKVG=0, MUSE_FUSE_NORMS=0 and MUSE_SBMM_F16=0 as in examples/spec_sampling.rs.
+//! MUSE_ATTN_SPLIT=0 runs the drafter's attention as dattn rather than dattn_split
+//! (Drafter::attn_split, on by default, which Drafter::load reads from it).
 //!
 //!     cargo run --release -p muse --example draft_profile -- $MUSE_DIR $DFLASH_DIR [contexts, default 2048,32768] [steps, default 20]
 
@@ -85,14 +87,15 @@ fn main() -> anyhow::Result<()> {
     let c = d.cfg.clone();
     let window = c.sliding_window;
     println!(
-        "loaded in {:.1} s; drafter: {} layers, hidden {}, block {}, k {K}, window {window}; fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}",
+        "loaded in {:.1} s; drafter: {} layers, hidden {}, block {}, k {K}, window {window}; fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}, attn_split {}",
         t_load.elapsed().as_secs_f64(),
         c.num_layers,
         c.hidden_size,
         d.block,
         m.fuse_qkvg,
         m.fuse_norms,
-        m.sbmm_f16_params
+        m.sbmm_f16_params,
+        d.attn_split
     );
 
     // per draft step: (multiply-adds per row = weights read, rows, bytes per weight) by matmul kind

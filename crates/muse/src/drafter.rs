@@ -23,9 +23,13 @@ use serde_json::Value;
 use crate::checkpoint::Checkpoint;
 use crate::model::{kernel_defines, profile_cut, Muse, Tap, Q4, SRC};
 
-const DSRC: &str = include_str!("drafter.metal");
+/// The drafter's own kernels (drafter.metal); tests and examples build them with its defines.
+pub const DSRC: &str = include_str!("drafter.metal");
 const DMV_ROWS: usize = 4; // DR
 const DMV_TOKENS: usize = 8; // DTB
+/// SIMD groups per threadgroup of dattn_split (Drafter::attn_split), each taking a slice of a row's
+/// keys; fewer if the pipeline allows fewer threads. 1 ..= 32 all work.
+pub const ATTN_SPLITS: usize = 16;
 
 #[derive(Clone, Debug)]
 pub struct DrafterConfig {
@@ -205,6 +209,7 @@ struct Kernels {
     dmv: [Pipeline; 2], // float32, bfloat16 weights
     conv: Pipeline,
     attn: Pipeline,
+    attn_split: Pipeline,
     topk: Pipeline,
     walk: [Pipeline; 2], // float32, bfloat16 codebooks
 }
@@ -214,6 +219,12 @@ pub struct Drafter {
     /// rows per drafting forward (anchor + masks), 2 ..= cfg.block_size; drafts at most block - 1.
     /// The Python engine found 8 as good as the trained 16 at k = 7, for half the rows (A8).
     pub block: usize,
+    /// The block's attention as dattn_split, keys split across SIMD groups and K/V read once for 4
+    /// query heads, rather than dattn: the same result up to float32 rounding (needs the heads in
+    /// fours; else dattn). Default on (phase C item 6b: the drafter's attention 4.60 -> 1.51 ms per
+    /// draft step at 2k, drafted decode at T 0 on muse-bench tasks 44.3 -> 45.0 tok/s, median of 3);
+    /// MUSE_ATTN_SPLIT=0 at Drafter::load turns it off.
+    pub attn_split: bool,
     gpu: Arc<Gpu>,
     kn: Kernels,
     fc: Q4,
@@ -416,6 +427,7 @@ impl Drafter {
             dmv: [dp("dmv", "float")?, dp("dmv", "bfloat")?],
             conv: dp("dconv", "float")?,
             attn: dp("dattn", "float")?,
+            attn_split: dp("dattn_split", "float")?,
             topk: dp("topk", "float")?,
             walk: [dp("walk", "float")?, dp("walk", "bfloat")?],
         };
@@ -446,6 +458,7 @@ impl Drafter {
         let chunk = muse.chunk;
         Ok(Self {
             block: cfg.block_size.min(8),
+            attn_split: std::env::var("MUSE_ATTN_SPLIT").map_or(true, |v| v != "0"),
             fc: q4("fc")?,
             hidden_norm: f("hidden_norm.weight")?,
             norm: f("norm.weight")?,
@@ -594,14 +607,16 @@ impl Drafter {
             self.qk_norm_rope(&mut b, q, c.num_heads, &l.q_norm, pos, t);
             self.qk_norm_rope(&mut b, kb, c.num_kv_heads, &l.k_norm, pos, t);
             self.cut(&mut b, "q/k norm + rope")?;
-            b.groups(
-                &self.kn.attn,
-                &[q.arg(), kb.arg(), vb.arg(), cache.k[i].arg(), cache.v[i].arg(), o.arg(), Arg::u32(c.num_heads as u32),
-                  Arg::u32(c.num_kv_heads as u32), Arg::u32(t as u32), Arg::i32(pos as i32), Arg::i32(cache.valid_from as i32),
-                  Arg::i32(c.sliding_window as i32), Arg::u32(cache.ring as u32), Arg::f32((c.head_dim as f32).powf(-0.5))],
-                [t * c.num_heads, 1, 1],
-                [32, 1, 1],
-            );
+            let args = [q.arg(), kb.arg(), vb.arg(), cache.k[i].arg(), cache.v[i].arg(), o.arg(), Arg::u32(c.num_heads as u32),
+                        Arg::u32(c.num_kv_heads as u32), Arg::u32(t as u32), Arg::i32(pos as i32), Arg::i32(cache.valid_from as i32),
+                        Arg::i32(c.sliding_window as i32), Arg::u32(cache.ring as u32), Arg::f32((c.head_dim as f32).powf(-0.5))];
+            if self.attn_split && c.num_heads % 4 == 0 {
+                // a threadgroup per (row, 4 heads), its SIMD groups splitting the row's keys
+                let splits = ATTN_SPLITS.min(self.kn.attn_split.max_threads() / 32).max(1);
+                b.groups(&self.kn.attn_split, &args, [t * c.num_heads / 4, 1, 1], [32 * splits, 1, 1]);
+            } else {
+                b.groups(&self.kn.attn, &args, [t * c.num_heads, 1, 1], [32, 1, 1]);
+            }
             self.cut(&mut b, "attention")?;
             muse.qmv(&mut b, &l.o, o.arg(), a.arg(), t);
             self.cut(&mut b, "matmul o")?;

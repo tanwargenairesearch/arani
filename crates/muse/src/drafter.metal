@@ -83,6 +83,94 @@ kernel void dattn(device const float* q [[buffer(0)]], device const float* kb [[
     for (int j = 0; j < PER; j++) out[ulong(gid) * D + lane + 32 * j] = acc[j] / l;
 }
 
+// dattn_split: dattn's keys, scores and softmax (same arguments and semantics), with each row's keys
+// split across the SIMD groups of a threadgroup (flash-decoding) and K/V read once for 4 query
+// heads. In exact arithmetic it is dattn; in float32 only the rounding differs (the sums run in
+// another order, and each slice is rescaled once more when the slices meet).
+// - Threadgroup = (row r, heads 4hq .. 4hq + 3), any nsg <= 32 SIMD groups. The row's n keys,
+//   positions start = max(lo, P + r + 1 - W) .. P + T as in dattn, are cut into nsg contiguous slices
+//   of n / nsg rounded down or up; SIMD group sg takes slice sg (some are empty when there are fewer
+//   keys than SIMD groups). Context keys come from the ring, slot s % ring, block keys from kb, vb.
+// - In a SIMD group, lane 8g + i serves head 4hq + g: it holds float4s i + 8c (c < D / 32) of the
+//   head's q and output, and reads the same float4s of each key's K and V row, so a load instruction
+//   covers 8 lanes' contiguous 128 bytes, the same addresses for every head of one KV head. A key's
+//   score is its 8 lanes' shares summed by an xor butterfly (the 8 lanes get the same bits).
+// - Each SIMD group keeps an online softmax (m, l, acc) over its slice, as dattn does over all keys.
+//   At the end the slices meet in threadgroup memory: M = max of the non-empty slices' m,
+//   L = sum of l_k exp(m_k - M), and the accs, each times exp(m_k - M), summed in SIMD-group order.
+//   An empty slice has l = 0 (a non-empty one l >= 1) and weighs exactly 0, never exp(-inf - -inf).
+// Grid: T * H / 4 threadgroups (H a multiple of 4, D of 32) of 32 * nsg threads.
+#define DSPLIT_UNROLL _Pragma("clang loop unroll(full)")
+
+// One key for one lane of dattn_split: kr and vr point at the lane's first float4 of the key's K and
+// V rows. The online softmax update is dattn's.
+inline void dsplit_key(device const float4* kr, device const float4* vr, thread const float4* qv, thread float4* acc,
+                       thread float& m, thread float& l) {
+    float sc = 0.0f;
+    DSPLIT_UNROLL for (int c = 0; c < D / 32; c++) sc += dot(qv[c], float4(kr[8 * c]));
+    sc += simd_shuffle_xor(sc, 1);
+    sc += simd_shuffle_xor(sc, 2);
+    sc += simd_shuffle_xor(sc, 4);
+    float m_new = max(m, sc), corr = exp(m - m_new), p = exp(sc - m_new);
+    l = l * corr + p;
+    if (corr != 1.0f)  // the max rose; otherwise acc * corr is acc
+        DSPLIT_UNROLL for (int c = 0; c < D / 32; c++) acc[c] *= corr;
+    DSPLIT_UNROLL for (int c = 0; c < D / 32; c++) acc[c] += p * float4(vr[8 * c]);
+    m = m_new;
+}
+
+kernel void dattn_split(device const float* q [[buffer(0)]], device const float* kb [[buffer(1)]], device const float* vb [[buffer(2)]],
+                        device const float* kc [[buffer(3)]], device const float* vc [[buffer(4)]], device float* out [[buffer(5)]],
+                        constant uint& H [[buffer(6)]], constant uint& KVH [[buffer(7)]], constant uint& T [[buffer(8)]],
+                        constant int& P [[buffer(9)]], constant int& lo [[buffer(10)]], constant int& W [[buffer(11)]],
+                        constant uint& ring [[buffer(12)]], constant float& scale [[buffer(13)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int CH = D / 32;  // float4s of a head's row per lane
+    threadgroup float tm[32 * 4], tl[32 * 4];  // [SIMD group][head]: its slice's m and l
+    threadgroup float4 tacc[32 * CH];          // [c][lane]: the accs summed so far
+    uint r = tg / (H / 4), g = lane / 8, i = lane % 8;
+    uint h = (tg % (H / 4)) * 4 + g, kvh = h / (H / KVH);
+    device const float4* q4 = (device const float4*)(q + (ulong(r) * H + h) * D) + i;
+    float4 qv[CH], acc[CH];
+    DSPLIT_UNROLL for (int c = 0; c < CH; c++) { qv[c] = float4(q4[8 * c]) * scale; acc[c] = float4(0.0f); }
+    float m = -INFINITY, l = 0.0f;
+    // dattn's keys for row r, start .. P + T (n of them); this SIMD group's slice a .. b of them
+    int start = max(lo, P + int(r) + 1 - W), n = P + int(T) - start;
+    int a = start + n * int(sg) / int(nsg), b = start + n * int(sg + 1) / int(nsg);
+    // the context keys a .. min(b, P) from the ring, position s in slot s % ring: key a's offset, then
+    // one slot further per key, back to slot 0 after slot ring - 1
+    ulong stride = ulong(KVH) * D, span = ulong(ring) * stride;
+    ulong off = a < P ? (ulong(uint(a) % ring) * KVH + kvh) * D : 0;
+    for (int s = a; s < min(b, P); s++) {
+        dsplit_key((device const float4*)(kc + off) + i, (device const float4*)(vc + off) + i, qv, acc, m, l);
+        off += stride;
+        if (off >= span) off -= span;
+    }
+    // then the block's own keys max(a, P) .. b, row s - P of kb and vb
+    for (int s = max(a, P); s < b; s++) {
+        ulong o = (ulong(s - P) * KVH + kvh) * D;
+        dsplit_key((device const float4*)(kb + o) + i, (device const float4*)(vb + o) + i, qv, acc, m, l);
+    }
+    // merge the slices (barriers in uniform control flow: every thread runs every one)
+    if (i == 0) { tm[sg * 4 + g] = m; tl[sg * 4 + g] = l; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float M = -INFINITY, L = 0.0f;
+    for (uint k = 0; k < nsg; k++) if (tl[k * 4 + g] > 0.0f) M = max(M, tm[k * 4 + g]);
+    for (uint k = 0; k < nsg; k++) if (tl[k * 4 + g] > 0.0f) L += exp(tm[k * 4 + g] - M) * tl[k * 4 + g];
+    float w = l > 0.0f ? exp(m - M) : 0.0f;
+    DSPLIT_UNROLL for (int c = 0; c < CH; c++) acc[c] *= w;
+    for (uint k = 0; k + 1 < nsg; k++) {
+        if (sg == k)
+            DSPLIT_UNROLL for (int c = 0; c < CH; c++) tacc[c * 32 + lane] = k == 0 ? acc[c] : tacc[c * 32 + lane] + acc[c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg == nsg - 1) {
+        device float4* o4 = (device float4*)(out + (ulong(r) * H + h) * D) + i;
+        DSPLIT_UNROLL for (int c = 0; c < CH; c++) o4[8 * c] = (nsg > 1 ? tacc[c * 32 + lane] + acc[c] : acc[c]) / L;
+    }
+}
+
 // Each row's TOPK largest values (TOPK <= 32), largest first, ties to the lower index: the
 // selector's candidates and their logits. One threadgroup of up to 32 SIMD groups per row. Each lane
 // keeps the best TOPK of its strided share, each SIMD group merges its lanes' lists in TOPK rounds
