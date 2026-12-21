@@ -1,14 +1,16 @@
 //! The DFlash-2 drafter and speculative decoding on the tiny Muse, against the tiny random drafter
 //! the Python engine wrote (tests/fixtures/tiny_int4/drafter, from scripts/make_drafter_fixture.py).
 //! The pieces are checked against Python's numbers; speculative decoding against the property it
-//! guarantees: whatever the drafter proposes, the output is exactly greedy decoding.
+//! guarantees: whatever the drafter proposes, the output is exactly greedy decoding. Sampled
+//! speculation's law is checked on the CPU (tests/spec_sampling.rs); here, that it runs the same
+//! rows and leaves the caches as plain decoding does.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use mtl::{Batch, Buffer};
 use muse::checkpoint::Checkpoint;
-use muse::spec::{decode, decode_each, generate};
+use muse::spec::{decode, decode_each, decode_each_sampled, generate, Sampling, SpecPolicy};
 use muse::{argmax, DraftCache, Drafter, KvType, Muse, Tap};
 
 fn fixture() -> PathBuf {
@@ -253,4 +255,90 @@ fn decode_refuses_caches_out_of_step() {
     let logits = m.prefill(&mut cache, &r.prompt).unwrap().0; // without the drafter
     let mut dc = d.new_cache();
     assert!(decode(&m, &d, &mut cache, &mut dc, argmax(&logits), 8, 7, &|_| false).is_err());
+}
+
+/// xorshift64*, uniforms in [0, 1)
+fn uniforms(mut s: u64) -> impl FnMut() -> f64 {
+    move || {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        (s.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[test]
+fn sampled_speculation_with_top_k_1_is_greedy_decoding() {
+    // top-k 1 makes every row's distribution Muse's argmax: a draft is accepted exactly when it
+    // matches, so any misaligned row or wrong resample shows up as a different token
+    let r = reference();
+    let s = Sampling { temperature: 1.0, top_k: 1, top_p: 1.0 };
+    for chunk in [512, 4] {
+        let (m, d) = load(chunk);
+        for k in [1, 3, 7] {
+            let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+            let mut rng = uniforms(11);
+            let dist = |row: &[f32]| s.dist(row);
+            let mut always = SpecPolicy { adaptive: false, ..SpecPolicy::default() };
+            let (tokens, stats) =
+                decode_each_sampled(&m, &d, &mut cache, &mut dc, first, r.greedy.len(), k, &dist, &mut rng, &mut always, &mut |_| true)
+                    .unwrap();
+            assert_eq!(tokens, r.greedy, "chunk {chunk}, k {k}");
+            assert_eq!(cache.tokens, [&r.prompt[..], &r.greedy[..r.greedy.len() - 1]].concat());
+            assert_eq!(dc.tokens(), &cache.tokens[..]);
+            assert!(stats.steps() < r.greedy.len(), "k {k}: {:?}", stats.accepted);
+        }
+    }
+}
+
+#[test]
+fn sampled_speculation_leaves_the_caches_as_plain_decoding_does() {
+    // at the server's sampling settings: whatever was sampled, both caches hold exactly the
+    // returned tokens but the last, so greedy decoding from them matches a fresh cache's
+    let r = reference();
+    let s = Sampling { temperature: 1.0, top_k: 64, top_p: 0.95 };
+    for chunk in [512, 4] {
+        let (m, d) = load(chunk);
+        for seed in [1, 2, 3] {
+            let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+            let mut rng = uniforms(seed);
+            let dist = |row: &[f32]| s.dist(row);
+            let mut seen = vec![];
+            let mut policy = SpecPolicy::default();
+            let (tokens, _) = decode_each_sampled(&m, &d, &mut cache, &mut dc, first, 20, 7, &dist, &mut rng, &mut policy, &mut |t| {
+                seen.push(t);
+                true
+            })
+            .unwrap();
+            assert_eq!(seen, tokens, "every token handed out once, in order");
+            assert_eq!(cache.tokens, [&r.prompt[..], &tokens[..tokens.len() - 1]].concat());
+            assert_eq!(dc.tokens(), &cache.tokens[..]);
+            let last = *tokens.last().unwrap();
+            let (more, _) = decode(&m, &d, &mut cache, &mut dc, last, 8, 7, &|_| false).unwrap();
+            let seq = [&r.prompt[..], &tokens[..]].concat();
+            assert_eq!(&more[1..], &greedy(&m, &seq, 7)[..], "chunk {chunk}, seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn plain_steps_from_the_policy_give_the_same_tokens_and_caches() {
+    // top-k 1 again, so the tokens must be greedy decoding's whichever steps draft: first 5 plain
+    // steps, then speculation, with a policy that may drop back to plain steps at any time
+    let r = reference();
+    let s = Sampling { temperature: 1.0, top_k: 1, top_p: 1.0 };
+    for chunk in [512, 4] {
+        let (m, d) = load(chunk);
+        let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+        let mut rng = uniforms(5);
+        let dist = |row: &[f32]| s.dist(row);
+        let mut policy = SpecPolicy { plain_left: 5, cooldown: 3, ..SpecPolicy::default() };
+        let (tokens, stats) =
+            decode_each_sampled(&m, &d, &mut cache, &mut dc, first, r.greedy.len(), 7, &dist, &mut rng, &mut policy, &mut |_| true).unwrap();
+        assert_eq!(tokens, r.greedy, "chunk {chunk}");
+        assert_eq!(cache.tokens, [&r.prompt[..], &r.greedy[..r.greedy.len() - 1]].concat());
+        assert_eq!(dc.tokens(), &cache.tokens[..]);
+        assert!(stats.proposed[..5].iter().all(|&p| p == 0), "the first 5 steps are plain: {:?}", stats.proposed);
+        assert!(stats.drafting_steps() > 0, "then it speculates: {:?}", stats.proposed);
+    }
 }

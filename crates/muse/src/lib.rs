@@ -12,5 +12,5 @@ pub mod spec;
 pub use attention::{AttnKind, Attention, PREFILL_MIN_TOKENS};
 pub use config::Config;
 pub use drafter::{DraftCache, Drafter, DrafterConfig};
-pub use spec::SpecStats;
+pub use spec::{Dist, Sampling, SpecPolicy, SpecStats};
 pub use model::{argmax, kernel_defines, Cache, KvType, Matmul, Muse, Prefill, Snapshot, Tap, CHUNK, QMM, SRC};
