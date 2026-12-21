@@ -646,9 +646,10 @@ It ran with the same server settings as the earlier copying build (`muse_smoke`,
 llama.cpp's footprint on the same benchmark is 5.8 GiB.
 
 **What the footprint does and doesn't show.** A process's footprint counts only memory charged to
-that process. With the weights read in place, Metal wires the mapped file pages while it uses them,
-and the system is charged for wired file pages, not the process. The comparison session measured
-this during the full run:
+that process. With the weights read in place, the mapped file pages are wired while the GPU works,
+and the system is charged for wired file pages, not the process. That Metal is what wires them is
+an inference (see "Idle against busy" below). The comparison session measured this during the full
+run:
 - `vmmap` showed the 13.9 GB weight mapping as only 0.4 GB resident in the process;
 - the footprint was 5.6 GB.
 
@@ -664,8 +665,9 @@ muse-rs that is:
 
 What reading in place does buy:
 - no second copy at load (page cache plus an anonymous copy), and a 1.6 s load instead of 6.6 s;
-- weights that macOS can drop and read again from the SSD, instead of swapping them out, once Metal
-  no longer has them wired: by the measurement below, whenever the server is idle;
+- weights that macOS can drop and read again from the SSD, instead of swapping them out, once
+  they're no longer wired: by the measurements below, within seconds of the GPU going idle, even
+  between requests;
 - the same accounting as llama.cpp, so per-process numbers compare like for like.
 
 **System-wide.** The comparison also measured what a footprint leaves out. `vm_stat` gives wired +
@@ -686,8 +688,8 @@ What it shows:
   and between requests macOS can drop them like any file cache.
 - **While the GPU works, they are.** During the request, system-wide use rose by about the weights
   plus the footprint (17.3 GiB above the level after exit), while the footprint stayed under
-  3.8 GiB. That points to Metal wiring the weight pages while the GPU reads them and releasing them
-  when it's idle.
+  3.8 GiB. That points to the weight pages being wired while the GPU reads them and unwired when
+  it's idle. That Metal does it is an inference.
 - **The KV cache fills as it's used.** After one 8k request the process's Metal buffers held
   3.1 GiB; over the full benchmark the footprint peaked at 6.2 GiB. So 3.59 GiB is the memory at
   that moment, not the KV reservation.
@@ -697,6 +699,27 @@ What it shows:
 These are differences of system-wide counters, so other processes move them too: the level after
 exit was 1.8 GiB below the level before start. Over the 5 s around exit the noise looks small,
 since the drop matches the footprint to 0.1 GiB.
+
+**Idle against busy.** The comparison later sampled `vm_stat` on a server with the drafter (build
+`e22a311d…`, `--draft`) for 5 minutes after its last request, every 10 s, and then every 3 s during
+the next task's requests (`research/comparison/runs/eval/muse-B/idle_mem.findings.md`):
+
+| | wired GiB | file-backed GiB | server footprint GiB |
+|---|---|---|---|
+| idle, 19 s to 5 min after the last request (31 samples) | 4.00-4.01 | 19.12-19.19 | 6.40 |
+| busy, BFCL requests in flight (6 samples) | 21.61-22.25 | 3.85-3.86 | 6.40-6.65 |
+
+- About 15 GiB of file pages count as wired only while GPU work is in flight. By size that is the
+  model's and the drafter's files together (14.4 + 1.75 GB, 15.0 GiB); that they are those pages
+  is inferred from the size, not traced page by page.
+- They switch within one 5 s sample of the GPU going idle or starting, even between requests inside
+  a task. Nothing is freed or written out: idle, they stay resident as clean file cache.
+- The server's footprint doesn't move with them, so the footprint never shows them.
+- The mechanism is an inference, not traced in the kernel or in Metal: most likely Metal making the
+  no-copy buffers resident while command buffers run.
+- So a system-wide reading taken while the server is idle, even seconds after a request, leaves the
+  weights out, and a peak taken while it's busy includes them. With the drafter, serving takes
+  about 15 GiB of weights plus the footprint.
 
 llama.cpp maps its file too, so its figure also needs its file added (14.6 GiB of Q4_K GGUF).
 ollama loads without mapping, so its figure includes the weights. The comparison's write-up gives
