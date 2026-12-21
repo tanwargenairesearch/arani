@@ -3,7 +3,8 @@
 //!
 //! Also the unprofiled forward's wall time (median of 10, cache rewound in between).
 //! MUSE_FUSE_QKVG=0 runs the matrices that share an input one dispatch each (Muse::fuse_qkvg);
-//! MUSE_FUSE_NORMS=0 and MUSE_SBMM_F16=0 turn off Muse::fuse_norms and Muse::sbmm_f16_params.
+//! MUSE_FUSE_NORMS=0 and MUSE_SBMM_F16=0 turn off Muse::fuse_norms and Muse::sbmm_f16_params;
+//! MUSE_QMV16=0 turns off Muse::qmv16 (1-4-row matmuls from half parameters).
 //!
 //!     cargo run --release -p muse --example profile -- $MUSE_DIR [contexts, default 0,16384,131072] [chunk tokens, default 512] [f32|f16]
 
@@ -28,7 +29,11 @@ fn main() -> anyhow::Result<()> {
     m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
     m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
     m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
-    println!("prefill matmuls: {:?}, fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}", m.prefill, m.fuse_qkvg, m.fuse_norms, m.sbmm_f16_params);
+    m.qmv16 = std::env::var("MUSE_QMV16").map_or(true, |v| v != "0");
+    println!(
+        "prefill matmuls: {:?}, fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}, qmv16 {}",
+        m.prefill, m.fuse_qkvg, m.fuse_norms, m.sbmm_f16_params, m.qmv16
+    );
     let c = m.cfg.clone();
     let ids: Vec<u32> = (0..t as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let (hid, inter, hd, kv) = (c.hidden_size, c.intermediate_size, c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);

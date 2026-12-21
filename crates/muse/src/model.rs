@@ -185,6 +185,8 @@ struct Kernels {
     qmv_batch: Pipeline,
     qmm: Pipeline,
     mlx: crate::mlx::MlxMatmul,
+    /// MLX's qmv from half scales and offsets, one matrix or several (Muse::qmv16)
+    qmv16: crate::qmv16::Qmv16,
     small: crate::smallbatch::SmallBatch,
     to16: Pipeline,
     from16: Pipeline,
@@ -219,6 +221,7 @@ impl Kernels {
             qmv_batch: p("qmv", &[("TB", QMV_TOKENS.to_string())])?,
             qmm: p("qmm", &[])?,
             mlx: crate::mlx::MlxMatmul::new(gpu)?,
+            qmv16: crate::qmv16::Qmv16::new(gpu)?,
             small: crate::smallbatch::SmallBatch::new(gpu, cfg.quant_group)?,
             to16: p("to16", &[])?,
             from16: p("from16", &[])?,
@@ -374,6 +377,12 @@ pub struct Muse {
     /// computed from them at load: half the bytes, read once per group. Default true; the same
     /// values, bit for bit.
     pub sbmm_f16_params: bool,
+    /// with Matmul::Mlx: 1-4-row matmuls (MLX's qmv: a decode row) read each matrix's own half
+    /// scales and offsets, as sbmm_f16_params does for 5-8 rows (qmv16.rs), and with fuse_qkvg
+    /// also on run q|k|v|gate and the MLP's gate|up as one dispatch each. The same values, bit for
+    /// bit. Default true: phase C item 4b's gate (examples/qmv16.rs) gave the 1-row matmuls 5.1%
+    /// and a decode token at 1k 63.4 -> 60.2 ms.
+    pub qmv16: bool,
     /// run each post-norm's residual add with the norm after it (the pre-FF norm; the next layer's
     /// input norm) as one kernel, and the q and k norms + RoPE with the KV store as one: 207 fewer
     /// small dispatches per forward (of 992 for a decode row). Default true; the same values.
@@ -475,6 +484,7 @@ impl Muse {
             prefill: Prefill::F32,
             fuse_qkvg: true,
             sbmm_f16_params: true,
+            qmv16: true,
             fuse_norms: true,
             scratch16: std::sync::Mutex::new((gpu.zeros(0), gpu.zeros(0))),
             gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
@@ -612,15 +622,16 @@ impl Muse {
     }
 
     /// `qmv` for several matrices of the same x: one dispatch where the small-batch kernel takes
-    /// them all (fuse_qkvg), otherwise one each. The same values either way.
+    /// them all (fuse_qkvg), or for 1-4 rows MLX's qmv from half parameters (fuse_qkvg and qmv16),
+    /// otherwise one each. The same values either way.
     pub(crate) fn qmv_many(&self, b: &mut Batch, ws: &[(&Q4, mtl::Arg)], x: mtl::Arg, t: usize) {
         let k = ws[0].0.k;
         let ns: Vec<usize> = ws.iter().map(|(w, _)| w.n).collect();
-        if self.fuse_qkvg
-            && self.matmul == Matmul::Mlx
-            && ws.iter().all(|(w, _)| w.k == k)
-            && crate::smallbatch::SmallBatch::supports_many(&ns, k, t)
-        {
+        let fusable = self.fuse_qkvg && self.matmul == Matmul::Mlx && ws.iter().all(|(w, _)| w.k == k);
+        if fusable && self.qmv16 && t <= 4 && crate::qmv16::Qmv16::supports_many(&ns, k) {
+            let mats: Vec<_> = ws.iter().map(|(w, y)| (w.codes.arg(), w.scales.arg(), w.offsets.arg(), y.clone(), w.n)).collect();
+            self.kn.qmv16.encode_many(b, &mats, x, k, t);
+        } else if fusable && crate::smallbatch::SmallBatch::supports_many(&ns, k, t) {
             let half = self.sbmm_f16_params;
             let mats: Vec<_> = ws
                 .iter()
@@ -661,6 +672,9 @@ impl Muse {
                 let (s16, b16) = &w.mlx16;
                 self.kn.mlx.encode16(b, codes, s16.arg(), b16.arg(), sc.0.arg(), sc.1.arg(), w.n, w.k, t);
                 b.threads(&self.kn.from16, &[sc.1.arg(), y, Arg::u32(ny as u32)], [ny, 1, 1], [256, 1, 1]);
+            } else if self.qmv16 && t <= 4 && crate::qmv16::Qmv16::supports(w.n, w.k) {
+                // MLX's qmv (below, tiles = false), from the half parameters
+                self.kn.qmv16.encode(b, codes, w.scales.arg(), w.offsets.arg(), x, y, w.n, w.k, t);
             } else {
                 self.kn.mlx.encode(b, codes, s, bias, x, y, w.n, w.k, t, t > 4);
             }

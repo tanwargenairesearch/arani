@@ -5,7 +5,7 @@
 //!
 //! Decode and long-context prefill fake the cache's length (zeros as K/V): attention's work
 //! depends only on how many keys there are, and this avoids prefilling 128k tokens first.
-//! MUSE_FUSE_NORMS=0 turns off Muse::fuse_norms.
+//! MUSE_FUSE_NORMS=0 turns off Muse::fuse_norms; MUSE_QMV16=0 turns off Muse::qmv16.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +30,8 @@ fn main() -> anyhow::Result<()> {
     let t0 = Instant::now();
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
     m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    println!("fuse_norms {}", m.fuse_norms);
+    m.qmv16 = std::env::var("MUSE_QMV16").map_or(true, |v| v != "0");
+    println!("fuse_norms {}, qmv16 {}", m.fuse_norms, m.qmv16);
     println!("loaded {:.1} GB in {:.1}s", m.weight_bytes() as f64 / 1e9, t0.elapsed().as_secs_f64());
     let ids: Vec<u32> = (0..2048u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let paths = [("ours qmm", Matmul::Ours, Prefill::F32), ("mlx", Matmul::Mlx, Prefill::F32), ("mlx f16", Matmul::Mlx, Prefill::F16)];

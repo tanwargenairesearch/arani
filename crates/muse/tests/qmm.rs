@@ -3,6 +3,7 @@
 
 use mtl::{f16, Arg, Gpu};
 use muse::mlx::{scales_and_biases, MlxMatmul};
+use muse::qmv16::Qmv16;
 use muse::smallbatch::SmallBatch;
 use muse::{kernel_defines, QMM, SRC};
 
@@ -307,4 +308,90 @@ fn half_scales_and_offsets_give_the_float32_tables_bits() {
             }
         }
     }
+}
+
+/// MLX's 1-4-row kernels ported to Meta's half scales and offsets (Qmv16: qmv_fast and qmv) give
+/// what MLX's own give from its float32 tables (MlxMatmul::encode, tiles = false), bit for bit, for
+/// 1-4 rows, with plain and hard group parameters (group_params): one matrix at a time, at
+/// qmv_fast's shapes (K a multiple of 512, N of 8; (256, 6656) is Muse's k and v) and qmv's (K not
+/// a multiple of 512, N not of 8, N under a threadgroup's 8 rows), and 1-4 matrices of different
+/// row counts in one dispatch (encode_many), with K for each kernel.
+#[test]
+fn qmv_from_half_parameters_gives_the_float32_tables_bits() {
+    let gpu = Gpu::new().unwrap();
+    let mlx = MlxMatmul::new(&gpu).unwrap();
+    let q16 = Qmv16::new(&gpu).unwrap();
+    let mut r = Rng(37);
+    let mut factored = false; // whether the hard parameters test anything anywhere
+    for hard in [false, true] {
+        // one matrix at a time: qmv_fast's, then qmv's
+        for (n, k) in [(96usize, 1024usize), (256, 6656), (32, 512), (96, 768), (100, 512), (13, 1280), (4, 256)] {
+            assert!(Qmv16::supports(n, k));
+            let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+            let (s16, o16) = group_params(&mut r, n * k / 256, hard);
+            let changes = factoring_changes_a_weight(&s16, &o16);
+            factored |= hard && changes;
+            // the few groups of the smallest shapes may all be ordinary
+            assert!(!hard || s16.len() < 32 || changes, "n={n} k={k}: the hard parameters test nothing");
+            let (ms, mb) = scales_and_biases(&s16, &o16);
+            let (cb, s32, b32) = (gpu.buffer(&codes), gpu.buffer(&ms), gpu.buffer(&mb));
+            let (sh, oh) = (gpu.buffer(&s16), gpu.buffer(&o16));
+            for t in 1..=4 {
+                let x: Vec<f32> = (0..t * k).map(|_| r.f()).collect();
+                let xb = gpu.buffer(&x);
+                let (want, got) = (gpu.zeros::<f32>(t * n), gpu.zeros::<f32>(t * n));
+                let mut b = gpu.batch();
+                mlx.encode(&mut b, cb.arg(), s32.arg(), b32.arg(), xb.arg(), want.arg(), n, k, t, false);
+                q16.encode(&mut b, cb.arg(), sh.arg(), oh.arg(), xb.arg(), got.arg(), n, k, t);
+                b.run().unwrap();
+                let want = want.to_vec();
+                assert!(want.iter().any(|v| *v != 0.0));
+                let d = differing(&want, &got.to_vec());
+                assert_eq!(d, 0, "hard {hard}, n={n} k={k} t={t}: {d} of {} outputs differ", want.len());
+            }
+        }
+        // several in one dispatch, of different row counts (q|k|v|gate's shape), for qmv_fast's K
+        // and qmv's
+        for k in [1024usize, 768] {
+            let mut mats = vec![];
+            for n in [128usize, 32, 8, 96] {
+                let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+                let (s16, o16) = group_params(&mut r, n * k / 256, hard);
+                factored |= hard && factoring_changes_a_weight(&s16, &o16);
+                let (ms, mb) = scales_and_biases(&s16, &o16);
+                mats.push((gpu.buffer(&codes), gpu.buffer(&ms), gpu.buffer(&mb), gpu.buffer(&s16), gpu.buffer(&o16), n));
+            }
+            for count in 1..=4 {
+                let ms = &mats[..count];
+                assert!(Qmv16::supports_many(&ms.iter().map(|m| m.5).collect::<Vec<_>>(), k));
+                for t in 1..=4 {
+                    let x: Vec<f32> = (0..t * k).map(|_| r.f()).collect();
+                    let xb = gpu.buffer(&x);
+                    let want: Vec<_> = ms.iter().map(|m| gpu.zeros::<f32>(t * m.5)).collect();
+                    let got: Vec<_> = ms.iter().map(|m| gpu.zeros::<f32>(t * m.5)).collect();
+                    let mut b = gpu.batch();
+                    for (m, y) in ms.iter().zip(&want) {
+                        mlx.encode(&mut b, m.0.arg(), m.1.arg(), m.2.arg(), xb.arg(), y.arg(), m.5, k, t, false);
+                    }
+                    let args: Vec<_> = ms.iter().zip(&got).map(|(m, y)| (m.0.arg(), m.3.arg(), m.4.arg(), y.arg(), m.5)).collect();
+                    q16.encode_many(&mut b, &args, xb.arg(), k, t);
+                    b.run().unwrap();
+                    for (i, (w, y)) in want.iter().zip(&got).enumerate() {
+                        let (w, y) = (w.to_vec(), y.to_vec());
+                        assert!(w.iter().any(|v| *v != 0.0));
+                        let d = differing(&w, &y);
+                        assert_eq!(d, 0, "hard {hard}, k={k}, {count} matrices, {t} rows: matrix {i}, {d} of {} outputs differ", w.len());
+                    }
+                }
+            }
+        }
+    }
+    assert!(factored, "the hard parameters never change a weight when factored");
+    // what encode_many does not take: no matrix or more than 4, rows not a multiple of 8, K not of
+    // the group
+    assert!(!Qmv16::supports_many(&[], 512));
+    assert!(!Qmv16::supports_many(&[8, 8, 8, 8, 8], 512));
+    assert!(!Qmv16::supports_many(&[128, 100], 512));
+    assert!(!Qmv16::supports_many(&[128], 640));
+    assert!(!Qmv16::supports(128, 640));
 }

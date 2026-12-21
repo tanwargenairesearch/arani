@@ -6,6 +6,7 @@ pub mod config;
 pub mod drafter;
 pub mod mlx;
 pub mod model;
+pub mod qmv16;
 pub mod smallbatch;
 pub mod spec;
 

@@ -321,3 +321,42 @@ fn fused_norms_give_the_same_bits() {
         }
     }
 }
+
+#[test]
+fn qmv_from_half_parameters_gives_the_same_bits() {
+    // with qmv16, forwards of 1-4 rows (MLX's qmv: a decode row) read the checkpoint's half scales
+    // and offsets, and with fuse_qkvg run q|k|v|gate and gate|up as one dispatch each: every logit
+    // must be bit-identical to MLX's qmv from the float32 tables, for 1-4 rows after a cached
+    // prompt and for the step after, which reads the K/V they stored; fused and not. The tiny
+    // model's K of 256 takes MLX's qmv, its down projection's 512 qmv_fast.
+    let (prompt, _, _) = reference();
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let (mut half, mut table) = (model(), model());
+    (half.qmv16, table.qmv16) = (true, false);
+    for fuse in [true, false] {
+        (half.fuse_qkvg, table.fuse_qkvg) = (fuse, fuse);
+        for rows in 1..=4 {
+            let (head, tail) = prompt.split_at(prompt.len() - rows);
+            let run = |m: &Muse| {
+                let mut cache = m.new_cache(64, KvType::F32);
+                m.forward(head, &mut cache, false).unwrap();
+                let logits = m.forward(tail, &mut cache, true).unwrap();
+                let next = argmax(&logits[logits.len() - m.cfg.vocab_size..]);
+                (logits, m.forward(&[next], &mut cache, false).unwrap())
+            };
+            let ((a, a_next), (b, b_next)) = (run(&half), run(&table));
+            assert!(same(&a, &b), "fuse_qkvg {fuse}: {rows} rows differ");
+            assert!(same(&a_next, &b_next), "fuse_qkvg {fuse}: the step after {rows} rows differs");
+        }
+    }
+    // and the fused path is the one taken: one dispatch per layer for q|k|v|gate and for gate|up
+    half.fuse_qkvg = true;
+    half.profile = Some(std::sync::Mutex::new(vec![]));
+    let mut cache = half.new_cache(64, KvType::F32);
+    half.forward(&prompt[..1], &mut cache, false).unwrap();
+    let p = half.profile.take().unwrap().into_inner().unwrap();
+    let dispatches = |kind: &str| p.iter().find(|e| e.0 == kind).map_or(0, |e| e.2);
+    let layers = half.cfg.num_layers;
+    assert_eq!(dispatches("matmul q k v gate"), layers, "q|k|v|gate: one dispatch per layer");
+    assert_eq!(dispatches("matmul mlp gate up"), layers, "gate|up: one dispatch per layer");
+}
