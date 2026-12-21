@@ -264,6 +264,17 @@ impl Cache {
         (0..self.ring.len()).filter(|&i| self.ring[i] < self.max_len)
     }
 
+    /// Moves the checkpoint (see Muse::prefill) to where the cache is now. muse-server calls it
+    /// where a prompt ends, before decoding: a next prompt that leaves the reply out (a client that
+    /// strips reasoning, say) branches there, and rewinds to it instead of starting over once the
+    /// reply has pushed that point out of the rings. Costs a copy of the sliding-window rings.
+    pub fn checkpoint(&mut self) {
+        let here = self.checkpoint.as_ref().is_some_and(|cp| cp.pos == self.len());
+        if !self.is_empty() && self.local().next().is_some() && !here {
+            self.take_checkpoint();
+        }
+    }
+
     fn take_checkpoint(&mut self) {
         let k = self.local().map(|i| self.k[i].as_slice().to_vec()).collect();
         let v = self.local().map(|i| self.v[i].as_slice().to_vec()).collect();

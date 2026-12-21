@@ -192,6 +192,33 @@ fn a_snapshot_starts_another_cache() {
 }
 
 #[test]
+fn a_checkpoint_where_the_prompt_ends_serves_the_next_prompt_without_the_reply() {
+    // muse-server checkpoints each prompt's end: when the client drops the reply (tau2 strips the
+    // reasoning), the next prompt branches there, long after the reply left it out of the rings
+    let m = small_rings(); // rings of 12 = window 8 + chunk 4
+    let (prompt, _, _) = reference();
+    for checkpointed in [false, true] {
+        let mut cache = m.new_cache(64, KvType::BF16);
+        let (logits, _) = m.prefill(&mut cache, &prompt[..20]).unwrap(); // from 0: no checkpoint
+        if checkpointed {
+            cache.checkpoint();
+        }
+        let mut next = argmax(&logits);
+        for _ in 0..10 {
+            next = argmax(&m.forward(&[next], &mut cache, false).unwrap()); // 30 tokens: rings hold 18 ..
+        }
+        let without_reply = extend(&prompt, 20, &[5, 6]);
+        let want = if checkpointed { 20 } else { 0 };
+        assert_eq!(m.reusable(&cache, &without_reply), want, "planned, checkpointed {checkpointed}");
+        let (logits, reused) = m.prefill(&mut cache, &without_reply).unwrap();
+        assert_eq!(reused, want, "kept, checkpointed {checkpointed}");
+        let mut c = m.new_cache(64, KvType::BF16);
+        let e = rel_err(&logits, &m.forward(&without_reply, &mut c, false).unwrap());
+        assert!(e < 1e-5, "relative error {e}");
+    }
+}
+
+#[test]
 fn a_deep_rewind_goes_back_to_the_checkpoint() {
     let m = small_rings(); // rings of 12 = window 8 + chunk 4
     let (prompt, _, _) = reference();
