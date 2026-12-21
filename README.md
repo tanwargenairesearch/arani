@@ -212,9 +212,13 @@ With the drafter (`--draft`), every request speculates, and each accepted token 
   `--spec-policy adaptive` (the default) takes plain steps while drafting is slower than not
   drafting; `always` drafts every step.
 
-The sampler draws from a generator seeded by the request's `seed`. Without the drafter, or under
-`--spec-policy always`, a seed repeats a sampled reply. The adaptive policy decides from measured
-step times, so under it the same seed can take other steps and give another reply.
+The sampler draws from a generator seeded by the request's `seed` (an extension on
+`/v1/messages`). A request without one gets 53 bits from the OS, echoed as `timings.seed`;
+sending that back repeats the draws. Before this was so, the seed came from the server's request
+count. Runs at T > 0 that started a fresh server each time therefore repeated each other: the nth
+request of every process drew the same seed. Runs at T 0 never used it. Without the drafter, or
+under `--spec-policy always`, a seed repeats a sampled reply. The adaptive policy decides from
+measured step times, so under it the same seed can take other steps and give another reply.
 
 At temperature 1 (top-k 64, top-p 0.95, effort low, 512 tokens, seeds 1 to 3, medians; M4 Pro), a
 story decodes at 19.5 tok/s and a Python module at 25.2, against 15.4 for both without the
@@ -300,7 +304,7 @@ With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` 
 plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing), and
 `spec_policy` gives the server's policy.
 
-Tests (41, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (42, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -324,7 +328,10 @@ Tests (41, on the real tokenizer and a tiny model; each change has a planted bug
 - a sampled request speculates, and at top-k 1 gives greedy's transcript with the drafter and
   without; a seed repeats a sampled reply without the drafter and under `--spec-policy always`.
   Of 3 planted bugs, all 3 fail: sampled requests decoded plain, a distribution without its top-k,
-  and `--spec-policy` ignored.
+  and `--spec-policy` ignored;
+- a request without a seed draws one from the OS and echoes it, and the echoed seed repeats the
+  reply. Of 2 planted bugs, both fail: the seed from the request count, and echoing only a seed
+  the request sent.
 
 ## R7: muse-bench
 

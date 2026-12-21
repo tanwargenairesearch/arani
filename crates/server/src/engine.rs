@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -545,6 +546,15 @@ impl Sampler {
     }
 }
 
+/// The seed of a request that sends none: 53 bits from the OS's generator, so replies at T > 0
+/// differ from run to run as a hosted API's do (a seed from the call count repeated them in every
+/// fresh server). timings.seed echoes it, exact as a JSON number; sent back, it repeats the draws.
+fn os_seed() -> Result<u64> {
+    let mut b = [0u8; 8];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).context("reading /dev/urandom for a seed")?;
+    Ok(u64::from_le_bytes(b) >> 11)
+}
+
 /// A uniform in [0, 1) from xorshift64* (53 bits).
 fn uniform(state: &mut u64) -> f64 {
     *state ^= *state >> 12;
@@ -679,7 +689,10 @@ impl Engine {
         let queue_ms = req.received.elapsed().as_secs_f64() * 1e3;
         let taken = Instant::now();
         let (name, route, evicted) = self.route(req)?;
-        let seed = req.seed.unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D);
+        let seed = match req.seed {
+            Some(s) => s,
+            None => os_seed()?,
+        };
         let mut sampler = Sampler::new(req.temperature, req.top_k, req.top_p, seed);
         self.calls += 1;
         let n = self.calls;
@@ -974,6 +987,8 @@ impl Engine {
                 // choosing tokens from logits on the CPU: argmax, or Sampling::dist and the draw (each
                 // verify row read under sampled speculation included; decode_each's argmax is not)
                 "sample_ms": sampler.seconds * 1e3,
+                // the sampler's seed: the request's, else drawn from the OS (see os_seed)
+                "seed": seed,
             }),
         };
         let sess = self.sessions.get_mut(&name).unwrap();
@@ -1699,6 +1714,26 @@ pub(crate) mod tests {
         assert!(timing(&wide, "draft_steps").as_u64().unwrap() > 0, "{}", wide["timings"]);
         let n = timing(&wide, "draft_steps").as_u64().unwrap() + timing(&wide, "plain_steps").as_u64().unwrap();
         assert!(n >= 1 && wide["usage"]["completion_tokens"].as_u64().unwrap() >= n);
+    }
+
+    #[test]
+    fn a_request_without_a_seed_draws_one_and_echoes_it() {
+        // fresh servers gave their nth unseeded request the same seed, so reruns at T > 0 repeated
+        // each other. Now each draws its own; sent back, the echoed seed repeats the reply (no
+        // drafter here: the adaptive policy could take other steps).
+        let mut unseeded = sampled("a", 1.0, 64);
+        unseeded.as_object_mut().unwrap().remove("seed");
+        let (mut e1, mut e2) = (tiny(), tiny());
+        let (r1, r2) = (e1.complete(&unseeded).unwrap(), e2.complete(&unseeded).unwrap());
+        let seed = timing(&r1, "seed");
+        assert_ne!(seed, timing(&r2, "seed"));
+        assert!(seed.as_u64().unwrap() < 1 << 53, "{seed}");
+        let mut again = unseeded.clone();
+        again["seed"] = seed.clone();
+        let mut e3 = tiny();
+        let r3 = e3.complete(&again).unwrap();
+        assert_eq!(timing(&r3, "seed"), seed);
+        assert_eq!(e3.sessions["a"].transcript, e1.sessions["a"].transcript);
     }
 
     #[test]

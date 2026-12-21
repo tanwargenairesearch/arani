@@ -186,7 +186,8 @@ pub fn request(body: &Value) -> Result<(Request, Shape)> {
         temperature: body["temperature"].as_f64().unwrap_or(1.0) as f32,
         top_p: body["top_p"].as_f64().unwrap_or(0.95) as f32,
         top_k: body["top_k"].as_u64().unwrap_or(64) as usize,
-        seed: None,
+        // not in Anthropic's API: an extension, so timings.seed can be sent back here too
+        seed: body["seed"].as_u64(),
         session: None,
         ignored,
         id_prefix: "toolu_",
