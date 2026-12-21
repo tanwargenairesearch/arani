@@ -135,6 +135,41 @@ fn prefill_reuses_the_longest_prefix_the_rings_allow() {
 }
 
 #[test]
+fn reusable_predicts_what_prefill_keeps() {
+    // muse-server plans its snapshots with Muse::reusable / reusable_from, so they must agree with
+    // prefill in every branch: plain reuse, ring reach, checkpoint restore, checkpoint too late,
+    // and a cache just restored from a snapshot.
+    let m = small_rings(); // window 8, rings of 12 slots
+    let (prompt, _, _) = reference();
+    let mut cache = m.new_cache(64, KvType::F32);
+    let step = |cache: &mut Cache, ids: &[u32], want: usize| {
+        let planned = m.reusable(cache, ids);
+        let (_, kept) = m.prefill(cache, ids).unwrap();
+        assert_eq!((planned, kept), (want, want), "planned vs kept for {} ids", ids.len());
+    };
+    step(&mut cache, &prompt[..16], 0); // empty cache
+    step(&mut cache, &prompt, 16); // extends; checkpoint at 16
+    m.forward(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &mut cache, false).unwrap(); // 36 tokens, rings hold 24 ..
+    step(&mut cache, &extend(&prompt, 18, &[9, 9]), 16); // rings can't reach 18: back to the checkpoint
+    step(&mut cache, &extend(&prompt, 18, &[9, 9, 4]), 20); // extends what's there now
+    let snap = cache.snapshot(); // 21 tokens: rings hold 9 .. 20, no checkpoint once restored
+    step(&mut cache, &extend(&prompt, 10, &[3]), 0); // before the checkpoint (now 20) and the rings
+    let from_snap = [
+        (extend(&prompt, 18, &[9, 9, 4, 5]), 21), // extends
+        (extend(&prompt, 17, &[2]), 17),          // the rings still reach 17
+        (extend(&prompt, 15, &[2]), 0),           // they don't reach 15, and there's no checkpoint
+        (prompt[..4].to_vec(), 0),
+    ];
+    for (ids, want) in from_snap {
+        let planned = m.reusable_from(&snap, &ids);
+        let mut b = m.new_cache(64, KvType::F32);
+        b.restore(&snap).unwrap();
+        let (_, kept) = m.prefill(&mut b, &ids).unwrap();
+        assert_eq!((planned, kept), (want, want), "from the snapshot, {} ids", ids.len());
+    }
+}
+
+#[test]
 fn a_snapshot_starts_another_cache() {
     let mut m = small_rings();
     // our kernels compute a token the same whatever the chunk, so restored = computed exactly

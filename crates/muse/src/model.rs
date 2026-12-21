@@ -487,6 +487,26 @@ impl Muse {
         }
     }
 
+    /// How many tokens of `ids` `prefill` would keep from `cache` (it runs the rest), without
+    /// running anything: the server plans its snapshots with it.
+    pub fn reusable(&self, cache: &Cache, ids: &[u32]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        common_reachable(&cache.tokens, ids, cache.min_ring(), self.cfg.sliding_window).unwrap_or_else(|| {
+            cache.checkpoint.as_ref().map_or(0, |cp| if cp.pos <= common_keep(&cache.tokens, ids) { cp.pos } else { 0 })
+        })
+    }
+
+    /// The same for a cache just restored from `snap` (Cache::restore; it has no checkpoint).
+    pub fn reusable_from(&self, snap: &Snapshot, ids: &[u32]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let min_ring = snap.ring.iter().copied().min().unwrap_or(0);
+        common_reachable(&snap.tokens, ids, min_ring, self.cfg.sliding_window).unwrap_or(0)
+    }
+
     /// Make the cache hold a prefix of `ids`, as long as it can reuse, run the rest, and return the
     /// last token's logits and the number of tokens reused.
     ///
@@ -505,19 +525,18 @@ impl Muse {
         if ids.is_empty() {
             bail!("an empty prompt");
         }
-        let common = cache.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count();
-        let mut keep = common.min(ids.len() - 1); // at least one token runs, for its logits
-        let oldest = cache.len().saturating_sub(cache.min_ring()); // oldest position still in every ring
-        if (keep + 1).saturating_sub(self.cfg.sliding_window) < oldest {
+        let mut keep = common_reachable(&cache.tokens, ids, cache.min_ring(), self.cfg.sliding_window);
+        if keep.is_none() {
             match cache.checkpoint.take() {
-                Some(cp) if cp.pos <= keep => {
+                Some(cp) if cp.pos <= common_keep(&cache.tokens, ids) => {
                     cache.restore_checkpoint(&cp);
-                    keep = cp.pos;
+                    keep = Some(cp.pos);
                     cache.checkpoint = Some(cp);
                 }
-                _ => keep = 0,
+                _ => keep = Some(0),
             }
         }
+        let keep = keep.unwrap();
         if cache.checkpoint.as_ref().is_some_and(|cp| cp.pos > keep) {
             cache.checkpoint = None; // positions before it are about to be overwritten
         }
@@ -764,6 +783,20 @@ fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap>) -> Option<&'s mut dyn Tap> {
         }
         None => None,
     }
+}
+
+/// The tokens of `ids` a prefill keeps from a cache holding `tokens`, before the ring check: their
+/// common prefix, less one (at least one token runs, for its logits).
+fn common_keep(tokens: &[u32], ids: &[u32]) -> usize {
+    tokens.iter().zip(ids).take_while(|(a, b)| a == b).count().min(ids.len().saturating_sub(1))
+}
+
+/// common_keep, if the sliding-window rings (min_ring slots) still hold the window before it;
+/// None: the cache must go back to its checkpoint or start over.
+fn common_reachable(tokens: &[u32], ids: &[u32], min_ring: usize, window: usize) -> Option<usize> {
+    let keep = common_keep(tokens, ids);
+    let oldest = tokens.len().saturating_sub(min_ring); // oldest position still in every ring
+    ((keep + 1).saturating_sub(window) >= oldest).then_some(keep)
 }
 
 pub fn argmax(x: &[f32]) -> u32 {
