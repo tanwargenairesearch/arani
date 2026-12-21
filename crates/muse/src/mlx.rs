@@ -6,7 +6,8 @@
 //!
 //! Instantiated with float32 activations, like the rest of the engine, for Meta's group of 256.
 //! Launch rules follow MLX's host code: qmv for few tokens (each token reads the weights), qmm_t
-//! (32 x 32 tiles on the matrix units) for many.
+//! (32 x 32 tiles on the matrix units) for many. The half-precision qmm_t also comes in larger
+//! tiles (QmmTile), MLX's own template with BM and BN of 64.
 
 use anyhow::Result;
 use mtl::{Arg, Batch, Gpu, Pipeline};
@@ -23,6 +24,13 @@ MUSE_KERNEL("muse_qmm_t_unaligned", affine_qmm_t, float, 256, 4, false, false)
 MUSE_KERNEL("muse_qmm_t_half", affine_qmm_t, half, 256, 4, true, false)
 MUSE_KERNEL("muse_qmm_t_half_unaligned", affine_qmm_t, half, 256, 4, false, false)
 MUSE_KERNEL("muse_qmm_t_bf16", affine_qmm_t, bfloat16_t, 256, 4, true, false)
+// larger tiles for half (QmmTile): <T, group, bits, aligned_N, batched, has_global_scale, BM, BK, BN>
+MUSE_KERNEL("muse_qmm_t_half_64x32", affine_qmm_t, half, 256, 4, true, false, false, 64, 32, 32)
+MUSE_KERNEL("muse_qmm_t_half_64x32_unaligned", affine_qmm_t, half, 256, 4, false, false, false, 64, 32, 32)
+MUSE_KERNEL("muse_qmm_t_half_32x64", affine_qmm_t, half, 256, 4, true, false, false, 32, 32, 64)
+MUSE_KERNEL("muse_qmm_t_half_32x64_unaligned", affine_qmm_t, half, 256, 4, false, false, false, 32, 32, 64)
+MUSE_KERNEL("muse_qmm_t_half_64x64", affine_qmm_t, half, 256, 4, true, false, false, 64, 32, 64)
+MUSE_KERNEL("muse_qmm_t_half_64x64_unaligned", affine_qmm_t, half, 256, 4, false, false, false, 64, 32, 64)
 "#
 );
 
@@ -35,25 +43,92 @@ pub fn qmm_16bit(gpu: &Gpu, ty: &str) -> Result<Pipeline> {
     gpu.pipeline(SRC, &format!("muse_qmm_t_{ty}"), &[])
 }
 
+/// The tile of the half-precision qmm_t (`MlxMatmul::encode16_tiled`): BM rows of x (tokens) by BN
+/// rows of W (outputs) per threadgroup, BK = 32, always 2 x 2 SIMD groups (128 threads). MLX's own
+/// is 32 x 32; a larger tile dequantizes each weight fewer times per multiply-add (BM) and reads each
+/// x tile fewer times (BN), with fewer threadgroups to fill the GPU. Every tile sums each output's
+/// products in the same order with the same matrix-unit operations, so the same values, bit for
+/// bit (tests/qmm.rs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QmmTile {
+    #[default]
+    T32x32,
+    T64x32,
+    T32x64,
+    T64x64,
+}
+
+impl QmmTile {
+    pub const ALL: [QmmTile; 4] = [QmmTile::T32x32, QmmTile::T64x32, QmmTile::T32x64, QmmTile::T64x64];
+
+    /// (BM, BN)
+    pub fn dims(self) -> (usize, usize) {
+        match self {
+            QmmTile::T32x32 => (32, 32),
+            QmmTile::T64x32 => (64, 32),
+            QmmTile::T32x64 => (32, 64),
+            QmmTile::T64x64 => (64, 64),
+        }
+    }
+
+    /// "BMxBN", as `parse` takes it
+    pub fn name(self) -> &'static str {
+        match self {
+            QmmTile::T32x32 => "32x32",
+            QmmTile::T64x32 => "64x32",
+            QmmTile::T32x64 => "32x64",
+            QmmTile::T64x64 => "64x64",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.name() == s)
+    }
+
+    /// the aligned kernel's name in SRC (the unaligned one adds "_unaligned")
+    fn kernel(self) -> &'static str {
+        match self {
+            QmmTile::T32x32 => "muse_qmm_t_half",
+            QmmTile::T64x32 => "muse_qmm_t_half_64x32",
+            QmmTile::T32x64 => "muse_qmm_t_half_32x64",
+            QmmTile::T64x64 => "muse_qmm_t_half_64x64",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+impl std::fmt::Display for QmmTile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 pub struct MlxMatmul {
     qmv: Pipeline,
     qmv_fast: Pipeline,
     qmm: Pipeline,
     qmm_unaligned: Pipeline,
-    /// half precision: [aligned, unaligned]
-    qmm16: [Pipeline; 2],
+    /// half precision, by QmmTile::index: [aligned, unaligned]
+    qmm16: Vec<[Pipeline; 2]>,
 }
 
 impl MlxMatmul {
     pub fn new(gpu: &Gpu) -> Result<Self> {
         // no defines: MLX's templates have parameters named D and T
         let p = |f: &str| gpu.pipeline(SRC, f, &[]);
+        let half = |tile: QmmTile| -> Result<[Pipeline; 2]> {
+            let name = tile.kernel();
+            Ok([p(name)?, p(&format!("{name}_unaligned"))?])
+        };
         Ok(Self {
             qmv: p("muse_qmv")?,
             qmv_fast: p("muse_qmv_fast")?,
             qmm: p("muse_qmm_t")?,
             qmm_unaligned: p("muse_qmm_t_unaligned")?,
-            qmm16: [p("muse_qmm_t_half")?, p("muse_qmm_t_half_unaligned")?],
+            qmm16: QmmTile::ALL.into_iter().map(half).collect::<Result<_>>()?,
         })
     }
 
@@ -79,14 +154,35 @@ impl MlxMatmul {
 }
 
 impl MlxMatmul {
-    /// qmm_t with half-precision x, y, scales and biases.
+    /// qmm_t with half-precision x, y, scales and biases, in MLX's 32 x 32 tiles.
     #[allow(clippy::too_many_arguments)]
     pub fn encode16(&self, b: &mut Batch, codes: Arg, scales: Arg, biases: Arg, x: Arg, y: Arg, n: usize, k: usize, t: usize) {
-        let p = &self.qmm16[(n % 32 != 0) as usize];
+        self.encode16_tiled(b, codes, scales, biases, x, y, n, k, t, QmmTile::T32x32);
+    }
+
+    /// encode16 in `tile`s. The aligned kernel reads whole BN-row tiles of W unchecked, so it runs
+    /// only when BN divides n; the unaligned one checks the last tile's rows. Any t: the last
+    /// BM-row tile of x is always checked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode16_tiled(
+        &self,
+        b: &mut Batch,
+        codes: Arg,
+        scales: Arg,
+        biases: Arg,
+        x: Arg,
+        y: Arg,
+        n: usize,
+        k: usize,
+        t: usize,
+        tile: QmmTile,
+    ) {
+        let (bm, bn) = tile.dims();
+        let p = &self.qmm16[tile.index()][(n % bn != 0) as usize];
         let unused = (0..8).map(|_| Arg::Bytes(vec![0; 8]));
         let args: Vec<Arg> =
             [codes, scales, biases, x, y, Arg::i32(k as i32), Arg::i32(n as i32), Arg::i32(t as i32)].into_iter().chain(unused).collect();
-        b.groups(p, &args, [n.div_ceil(32), t.div_ceil(32), 1], [128, 1, 1]);
+        b.groups(p, &args, [n.div_ceil(bn), t.div_ceil(bm), 1], [128, 1, 1]);
     }
 }
 

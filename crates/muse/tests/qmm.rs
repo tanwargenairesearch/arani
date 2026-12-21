@@ -2,7 +2,7 @@
 //! (tiles with matrix units), with N not a multiple of qmm's 64-row tile and T around its 32.
 
 use mtl::{f16, Arg, Gpu};
-use muse::mlx::{scales_and_biases, MlxMatmul};
+use muse::mlx::{scales_and_biases, MlxMatmul, QmmTile};
 use muse::qmv16::Qmv16;
 use muse::smallbatch::SmallBatch;
 use muse::{kernel_defines, QMM, SRC};
@@ -394,4 +394,76 @@ fn qmv_from_half_parameters_gives_the_float32_tables_bits() {
     assert!(!Qmv16::supports_many(&[128, 100], 512));
     assert!(!Qmv16::supports_many(&[128], 640));
     assert!(!Qmv16::supports(128, 640));
+}
+
+/// The half-precision qmm_t in its larger tiles (QmmTile: BM x BN of 64x32, 32x64, 64x64) gives
+/// what MLX's 32 x 32 gives, bit for bit. Every tile is the same template (2 x 2 SIMD groups, BK =
+/// 32): x's tile is copied as is, W's dequantized element by element (scale * q + bias in float32,
+/// rounded to half) whatever the tile, and each output's accumulator, a float32 8 x 8 fragment
+/// starting at 0, takes the same simdgroup_multiply_accumulate on the same 8-row and 8-column
+/// fragments for each 8 of K in turn; the tile only changes how many fragments a SIMD group holds
+/// and in what order it visits them. Rows past M and N are zero in both and never stored. With N
+/// a multiple of 64, of 32 only, and of neither (the unaligned kernels), M a multiple of 64 and
+/// not, under one tile and over several, K a multiple of the group. 32 x 32 itself against the CPU
+/// on every 7th row.
+#[test]
+fn larger_qmm_tiles_give_the_32x32_bits() {
+    let gpu = Gpu::new().unwrap();
+    let mlx = MlxMatmul::new(&gpu).unwrap();
+    let mut r = Rng(41);
+    for (n, k) in [(256usize, 1024usize), (96, 768), (160, 256), (100, 512)] {
+        let groups = k / 256;
+        let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+        let (s16, o16) = group_params(&mut r, n * groups, false);
+        let (ms, mb) = scales_and_biases(&s16, &o16);
+        // rounded to half, as Q4::load does for the half-precision prefill
+        let sh: Vec<f16> = ms.iter().map(|&v| f16::from_f32(v)).collect();
+        let bh: Vec<f16> = mb.iter().map(|&v| f16::from_f32(v)).collect();
+        // the half weights the kernels dequantize
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| {
+                let (row, col) = (i / k, i % k);
+                let byte = codes[row * k / 2 + col / 2];
+                let q = if col % 2 == 0 { byte & 0xF } else { byte >> 4 } as f32;
+                let g = row * groups + col / 256;
+                f16::from_f32(sh[g].to_f32() * q + bh[g].to_f32()).to_f32()
+            })
+            .collect();
+        let (cb, sb, bb) = (gpu.buffer(&codes), gpu.buffer(&sh), gpu.buffer(&bh));
+        for t in [37usize, 100, 512] {
+            let x: Vec<f16> = (0..t * k).map(|_| f16::from_f32(r.f())).collect();
+            let xb = gpu.buffer(&x);
+            let ys: Vec<_> = QmmTile::ALL.iter().map(|_| gpu.zeros::<f16>(t * n)).collect();
+            let mut b = gpu.batch();
+            for (&tile, y) in QmmTile::ALL.iter().zip(&ys) {
+                mlx.encode16_tiled(&mut b, cb.arg(), sb.arg(), bb.arg(), xb.arg(), y.arg(), n, k, t, tile);
+            }
+            b.run().unwrap();
+            let want = ys[0].to_vec();
+            // 32 x 32 against the CPU (float64 sums of the same half inputs): within its output's
+            // rounding to half
+            let rows: Vec<usize> = (0..t).step_by(7).chain([t - 1]).collect();
+            let cpu: Vec<f64> = rows
+                .iter()
+                .flat_map(|&i| (0..n).map(move |j| (i, j)))
+                .map(|(i, j)| (0..k).map(|c| x[i * k + c].to_f32() as f64 * w[j * k + c] as f64).sum::<f64>())
+                .collect();
+            let scale = cpu.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+            let err = rows
+                .iter()
+                .flat_map(|&i| (0..n).map(move |j| (i, j)))
+                .zip(&cpu)
+                .map(|((i, j), v)| (want[i * n + j].to_f32() as f64 - v).abs())
+                .fold(0.0f64, f64::max);
+            assert!(scale > 0.0 && err / scale < 2e-3, "32x32, n={n} k={k} t={t}: relative error {}", err / scale);
+            for (tile, y) in QmmTile::ALL.iter().zip(&ys).skip(1) {
+                let got = y.to_vec();
+                let d = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(d, 0, "{tile}, n={n} k={k} t={t}: {d} of {} outputs differ from 32x32's", want.len());
+            }
+        }
+    }
+    assert_eq!(QmmTile::ALL.map(|t| QmmTile::parse(t.name())), QmmTile::ALL.map(Some));
+    assert_eq!(QmmTile::parse("64x128"), None);
+    assert_eq!(QmmTile::default(), QmmTile::T32x32);
 }
