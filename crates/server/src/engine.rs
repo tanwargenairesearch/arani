@@ -648,6 +648,7 @@ impl Engine {
     /// conversation goes on from the reused path either way.
     pub fn run(&mut self, req: &Request, sink: &mut dyn FnMut(Event) -> bool) -> Result<Reply> {
         let queue_ms = req.received.elapsed().as_secs_f64() * 1e3;
+        let taken = Instant::now();
         let (name, route, evicted) = self.route(req)?;
         let seed = req.seed.unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D);
         let mut sampler = Sampler::new(req.temperature, req.top_k, req.top_p, seed);
@@ -703,6 +704,7 @@ impl Engine {
         let (muse, chat, drafter) = (&self.muse, &*self.chat, self.drafter.as_ref());
         let sess = self.sessions.get_mut(&name).unwrap();
         let t0 = Instant::now();
+        let render_ms = (t0 - taken).as_secs_f64() * 1e3;
         if !reuse {
             sess.cache.truncate(0);
             if let Some(dc) = sess.draft.as_mut() {
@@ -895,6 +897,9 @@ impl Engine {
                 "predicted_ms": decode_s * 1e3,
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
                 "queue_ms": queue_ms,
+                // from taking the request to starting its prefill, on the CPU: routing, rendering and
+                // tokenizing the prompt, comparing it with the transcript, planning reuse
+                "render_ms": render_ms,
                 // which session, picked how (named | continues | prefix | new), and which went for it
                 "session": name,
                 "route": route,
@@ -1590,6 +1595,7 @@ pub(crate) mod tests {
         let s = e.complete(&sampled("one-hot", 1.0, 1)).unwrap();
         assert_eq!(e.sessions["greedy"].transcript, e.sessions["one-hot"].transcript);
         assert_eq!(timing(&s, "spec_policy"), "adaptive");
+        assert!(timing(&s, "render_ms").as_f64().unwrap() > 0.0);
         for r in [&g, &s] {
             assert!(timing(r, "draft_steps").as_u64().unwrap() > 0, "{}", r["timings"]);
             assert!(timing(r, "sample_ms").as_f64().unwrap() >= 0.0);

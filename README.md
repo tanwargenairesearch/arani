@@ -255,7 +255,8 @@ Switches for experiments:
 
 Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
 llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
-`tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+`tool_call_errors`. `render_ms` is the CPU time from taking a request to starting its prefill:
+routing, rendering and tokenizing the prompt, comparing it with the transcript, planning reuse. Tool calls the model wrote badly come back with an `x_error` explaining why.
 With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` those the policy
 ran plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing),
 and `spec_policy` gives the server's policy.
