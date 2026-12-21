@@ -252,21 +252,26 @@ async fn main() -> Result<()> {
         max_context: a.max_context,
         streams: Arc::new(AtomicU64::new(0)),
     };
-    let router = Router::new()
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
+    eprintln!("listening on http://127.0.0.1:{}", a.port);
+    axum::serve(listener, router(app)).await?;
+    Ok(())
+}
+
+fn router(app: App) -> Router {
+    Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .layer(axum::extract::DefaultBodyLimit::max(256 << 20)) // long agent histories exceed the 2 MB default
-        .with_state(app);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", a.port)).await?;
-    eprintln!("listening on http://127.0.0.1:{}", a.port);
-    axum::serve(listener, router).await?;
-    Ok(())
+        .with_state(app)
 }
 
-/// The engine thread: it owns the GPU and runs the jobs in the order they come.
+/// The engine thread: it owns the GPU and runs the jobs in the order they come. A client that
+/// hangs up drops its end of the job's channel (hyper notices the connection close and drops
+/// the handler or the stream), which the engine sees between prefill chunks and decoded tokens.
 fn spawn_engine(mut eng: engine::Engine, log: Option<PathBuf>) -> Result<mpsc::Sender<Job>> {
     let mut log = match log {
         Some(p) => Some(std::fs::OpenOptions::new().create(true).append(true).open(&p).with_context(|| format!("--log {}", p.display()))?),
@@ -276,11 +281,31 @@ fn spawn_engine(mut eng: engine::Engine, log: Option<PathBuf>) -> Result<mpsc::S
     std::thread::spawn(move || {
         for job in rx {
             if job.tx.is_closed() {
-                continue; // the client left while its request waited
+                eprintln!("a {} request: its client left while it waited", job.api);
+                continue;
             }
             let (stream, out) = (job.stream, job.tx.clone());
             let mut sink = |e: Event| if stream { out.send(Msg::Event(e)).is_ok() } else { !out.is_closed() };
-            let done = eng.run(&job.req, &mut sink).map_err(|e| format!("{e:#}"));
+            let here = || !out.is_closed();
+            let done = eng.run(&job.req, &mut sink, &here).map_err(|e| format!("{e:#}"));
+            match &done {
+                Ok(r) if r.timings["client_left"] == true => {
+                    let t = &r.timings;
+                    eprintln!(
+                        "request {} ({}, session {}): the client left during {}; the cache holds {} of the prompt's {} tokens ({} reused), {} generated",
+                        r.n,
+                        job.api,
+                        t["session"].as_str().unwrap_or("?"),
+                        t["client_left_in"].as_str().unwrap_or("?"),
+                        r.cached + t["prompt_n"].as_u64().unwrap_or(0) as usize,
+                        r.prompt_tokens,
+                        r.cached,
+                        r.completion_tokens
+                    );
+                }
+                Err(e) if e.starts_with("client_gone") => eprintln!("a {} request: {e}", job.api),
+                _ => {}
+            }
             if let (Some(f), Ok(r)) = (log.as_mut(), &done) {
                 let line = json!({"time": openai::now(), "api": job.api, "stream": stream, "prompt_tokens": r.prompt_tokens,
                                   "cached_tokens": r.cached, "completion_tokens": r.completion_tokens,
@@ -432,4 +457,61 @@ async fn count_tokens(State(app): State<App>, Json(body): Json<Value>) -> Respon
 
 async fn models(State(app): State<App>) -> Json<Value> {
     Json(openai::models(app.max_context))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpStream;
+    use std::time::Instant;
+
+    /// The server on a port of its own, with no engine: the test takes the jobs.
+    fn serve() -> (std::net::SocketAddr, mpsc::Receiver<Job>) {
+        let (tx, rx) = mpsc::channel();
+        let app = App {
+            jobs: Arc::new(Mutex::new(tx)),
+            chat: Arc::new(engine::tests::tiny_chat()),
+            today: || "2031-01-01".into(),
+            max_context: 512,
+            streams: Arc::new(AtomicU64::new(0)),
+        };
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || rt.block_on(async move { axum::serve(listener, router(app)).await }));
+        (addr, rx)
+    }
+
+    #[test]
+    fn a_client_that_hangs_up_closes_its_request() {
+        // while its request is in the engine: the job's channel closes, which is what the
+        // engine's `here` reads. Both APIs, streamed (once its stream has started) or not
+        let (addr, jobs) = serve();
+        for path in ["/v1/chat/completions", "/v1/messages"] {
+            for stream in [false, true] {
+                let body = json!({"model": "muse", "max_tokens": 8, "stream": stream,
+                                  "messages": [{"role": "user", "content": "hi"}]})
+                .to_string();
+                let mut sock = TcpStream::connect(addr).unwrap();
+                write!(sock, "POST {path} HTTP/1.1\r\nhost: muse\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+                let job = jobs.recv_timeout(Duration::from_secs(10)).unwrap();
+                if stream {
+                    assert!(job.tx.send(Msg::Event(Event::Started { prompt_tokens: 9, cached: 0 })).is_ok());
+                    let mut head = [0u8; 12];
+                    sock.read_exact(&mut head).unwrap();
+                    assert_eq!(&head, b"HTTP/1.1 200");
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!job.tx.is_closed(), "{path}, stream {stream}: closed with the client still there");
+                drop(sock);
+                let t = Instant::now();
+                while !job.tx.is_closed() {
+                    assert!(t.elapsed() < Duration::from_secs(15), "{path}, stream {stream}: the hang-up went unnoticed");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                eprintln!("{path}, stream {stream}: the hang-up was noticed in {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+    }
 }

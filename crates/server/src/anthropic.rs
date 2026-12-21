@@ -612,13 +612,13 @@ mod tests {
         let reply = e.run(&req, &mut |ev| {
             events.extend(s.event(&ev));
             true
-        });
+        }, &|| true);
         events.extend(s.done(&reply.unwrap()));
         let (sent_back, _) = replay(&events);
         let mut next = body.clone();
         next["messages"].as_array_mut().unwrap().extend([sent_back, json!({"role": "user", "content": "go on"})]);
         let (req2, _) = request(&next).unwrap();
-        let r = e.run(&req2, &mut |_| true).unwrap();
+        let r = e.run(&req2, &mut |_| true, &|| true).unwrap();
         assert_eq!(r.timings["route"], "continues");
         assert_eq!(r.timings["prefix_reason"], "continued");
     }

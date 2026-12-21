@@ -54,6 +54,44 @@ pub fn effort(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Muse::prefill_tap a chunk at a time, asking `go` before each: false stops it there (None), the
+/// cache holding the chunks run so far, a prefix of `ids`. The first chunk goes through
+/// prefill_tap, which rewinds the cache to what it keeps (and takes its checkpoint there), the
+/// rest through forward_tap. So the same chunks run as in one prefill_tap call, and the same
+/// logits, caches and checkpoint come out.
+fn prefill_chunks(
+    muse: &Muse,
+    cache: &mut Cache,
+    ids: &[u32],
+    mut tap: Option<&mut dyn Tap>,
+    go: &mut dyn FnMut() -> bool,
+) -> Result<Option<(Vec<f32>, usize)>> {
+    if !go() {
+        return Ok(None);
+    }
+    let to = (muse.reusable(cache, ids) + muse.chunk).min(ids.len());
+    let (mut logits, kept) = muse.prefill_tap(cache, &ids[..to], reborrow(&mut tap))?;
+    while cache.tokens.len() < ids.len() {
+        if !go() {
+            return Ok(None);
+        }
+        let at = cache.tokens.len();
+        logits = muse.forward_tap(&ids[at..(at + muse.chunk).min(ids.len())], cache, false, reborrow(&mut tap))?;
+    }
+    Ok(Some((logits, kept)))
+}
+
+/// A shorter borrow of an optional tap, for one call (as muse's own, which is private).
+fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap>) -> Option<&'s mut dyn Tap> {
+    match tap {
+        Some(t) => {
+            let t: &'s mut dyn Tap = &mut **t;
+            Some(t)
+        }
+        None => None,
+    }
+}
+
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -673,19 +711,26 @@ impl Engine {
     #[cfg(test)]
     pub fn complete(&mut self, body: &Value) -> Result<Value> {
         let req = crate::openai::request(body)?;
-        let reply = self.run(&req, &mut |_| true)?;
+        let reply = self.run(&req, &mut |_| true, &|| true)?;
         Ok(crate::openai::response(&reply))
     }
 
     /// Runs one request. `sink` hears the prompt start and the reply's pieces as they come (see
-    /// Event); it returns false when the client has gone, and decoding stops there.
+    /// Event); it returns false when the client has gone. `here` says whether the client is still
+    /// there. It is asked between prefill chunks and after every decoded token, since a long
+    /// prefill sends nothing and neither does a tool call's body. So a client that leaves stops the
+    /// request within a chunk or a token:
+    /// - in prefill, the cache keeps the chunks run so far (a prefix of the prompt, which a retry
+    ///   reuses), the session's conversation stays as it was, and the reply is empty
+    ///   (timings.client_left_in "prefill");
+    /// - in decode, the session keeps the reply so far (client_left_in "decode").
     ///
     /// With check_reuse, the logits the reused prefix gives at the prompt's last position are
     /// compared with a full prefill's from token 0, in a scratch cache ("reuse_check"); and without
     /// a drafter, the first CHECK_ROWS decoded tokens' logits with those of the same tokens run
     /// through prefill after it ("decode_check": what the two code paths alone change). The
     /// conversation goes on from the reused path either way.
-    pub fn run(&mut self, req: &Request, sink: &mut dyn FnMut(Event) -> bool) -> Result<Reply> {
+    pub fn run(&mut self, req: &Request, sink: &mut dyn FnMut(Event) -> bool, here: &dyn Fn() -> bool) -> Result<Reply> {
         let queue_ms = req.received.elapsed().as_secs_f64() * 1e3;
         let taken = Instant::now();
         let (name, route, evicted) = self.route(req)?;
@@ -758,13 +803,19 @@ impl Engine {
             sess.cache.restore(&self.snapshots[i].0)?;
             self.snapshots[i].1 = clock;
         }
-        // Prefill to each snapshot point, then to the end. The drafter reads the prompt's last
-        // window (what its sliding window will see), across the pieces.
+        // Prefill to each snapshot point, then to the end, a chunk at a time: before every chunk
+        // but the first, a client that has gone stops it (see prefill_chunks). The drafter reads
+        // the prompt's last window (what its sliding window will see), across the pieces.
         let from = drafter.map_or(0, |d| ids.len().saturating_sub(d.cfg.sliding_window));
-        let (mut logits, mut reused) = (vec![], None);
+        let (mut logits, mut reused, mut left, mut ran) = (vec![], None, false, false);
+        // the first chunk runs (Started found the client there); each later one asks
+        let mut go = || !std::mem::replace(&mut ran, true) || here();
         for p in points.iter().copied().chain([ids.len()]) {
             let mut tap = drafter.zip(sess.draft.as_mut()).map(|(d, dc)| d.context(dc, from));
-            let (l, r) = muse.prefill_tap(&mut sess.cache, &ids[..p], tap.as_mut().map(|t| t as &mut dyn Tap))?;
+            let Some((l, r)) = prefill_chunks(muse, &mut sess.cache, &ids[..p], tap.as_mut().map(|t| t as &mut dyn Tap), &mut go)? else {
+                left = true;
+                break;
+            };
             drop(tap);
             logits = l;
             reused.get_or_insert(r);
@@ -783,15 +834,17 @@ impl Engine {
         }
         let reused = reused.unwrap_or(0);
         let prefill_s = t0.elapsed().as_secs_f64();
+        let prefilled = sess.cache.tokens.len(); // the prompt's length, unless the client left
         // Where this prompt ends is where a next prompt that leaves the reply out branches (a
         // client that strips reasoning): the cache's checkpoint goes there, in both transcript
-        // modes, so they differ in the prompts alone.
-        let checkpoint_ms = reuse.then(|| {
+        // modes, so they differ in the prompts alone. A prefill the client left keeps the
+        // checkpoint where it branched.
+        let checkpoint_ms = (reuse && !left).then(|| {
             let t = Instant::now();
             sess.cache.checkpoint();
             t.elapsed().as_secs_f64() * 1e3
         });
-        let mut scratch = if self.check_reuse { Some(self.scratch.take().unwrap_or_else(|| muse.new_cache(self.max_context, self.kv))) } else { None };
+        let mut scratch = if self.check_reuse && !left { Some(self.scratch.take().unwrap_or_else(|| muse.new_cache(self.max_context, self.kv))) } else { None };
         let reuse_check = match scratch.as_mut() {
             Some(sc) => {
                 sc.truncate(0);
@@ -805,19 +858,24 @@ impl Engine {
 
         let t0 = Instant::now();
         let mut builder = Builder::new(chat, req.setup.tools.as_ref(), format!("{}{n}_", req.id_prefix))?;
-        let mut alive = true;
-        // the reply's pieces from each token, to the client; false once it has gone
+        let mut alive = !left;
+        // the reply's pieces from each token, to the client; false once it has gone (asked after
+        // every token: one inside a tool call or a header adds nothing to send)
         let mut hand = |t: u32| -> Result<bool> {
             for d in builder.push(t)? {
                 if alive {
                     alive = sink(Event::Delta(d));
                 }
             }
+            if alive {
+                alive = here();
+            }
             Ok(alive)
         };
         let mut stats = None;
         let mut kept: Vec<Vec<f32>> = vec![];
         let gen = match (drafter, sess.draft.as_mut()) {
+            _ if left => vec![],
             (Some(d), Some(dc)) => {
                 let first = sampler.pick(&logits);
                 let mut failed = None;
@@ -884,6 +942,7 @@ impl Engine {
         };
         let decode_s = t0.elapsed().as_secs_f64();
         let client_left = !alive;
+        let client_left_in = if left { Some("prefill") } else { client_left.then_some("decode") };
         for d in builder.finish()? {
             if alive {
                 alive = sink(Event::Delta(d));
@@ -938,9 +997,9 @@ impl Engine {
             timings: json!({
                 // llama.cpp's names: prompt_* is the prefill (to the first token), predicted_* the rest
                 "cache_n": reused,
-                "prompt_n": ids.len() - reused,
+                "prompt_n": prefilled - reused,
                 "prompt_ms": prefill_s * 1e3,
-                "prompt_per_second": (ids.len() - reused) as f64 / prefill_s.max(1e-9),
+                "prompt_per_second": (prefilled - reused) as f64 / prefill_s.max(1e-9),
                 "predicted_n": gen.len().saturating_sub(1),
                 "predicted_ms": decode_s * 1e3,
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
@@ -974,6 +1033,8 @@ impl Engine {
                 "ignored": req.ignored,
                 "images_unseen": images(&req.messages),
                 "client_left": client_left,
+                // where it left: "prefill" (stopped there, nothing generated), "decode", or null
+                "client_left_in": client_left_in,
                 // tool calls the model wrote that didn't parse (sent with empty arguments)
                 "tool_call_errors": call_errors,
                 // speculative decoding (llama.cpp's names, plus steps and drafting time): steps that
@@ -991,13 +1052,15 @@ impl Engine {
                 "seed": seed,
             }),
         };
-        let sess = self.sessions.get_mut(&name).unwrap();
-        sess.messages = req.messages.clone();
-        sess.messages.push(reply.message());
-        sess.prompt_len = ids.len();
-        sess.transcript = ids;
-        sess.transcript.extend(&gen);
-        sess.setup = req.setup.clone();
+        if !left {
+            let sess = self.sessions.get_mut(&name).unwrap();
+            sess.messages = req.messages.clone();
+            sess.messages.push(reply.message());
+            sess.prompt_len = ids.len();
+            sess.transcript = ids;
+            sess.transcript.extend(&gen);
+            sess.setup = req.setup.clone();
+        }
         Ok(reply)
     }
 }
@@ -1795,5 +1858,125 @@ pub(crate) mod tests {
             let rel = c["max_abs_diff"].as_f64().unwrap() / c["max_abs_logit"].as_f64().unwrap();
             assert!(rel < 1e-4, "relative difference {rel}: {c}");
         }
+    }
+
+    /// A request in session `session` whose prompt runs to many of tiny()'s 4-token chunks.
+    fn long(session: &str, max_tokens: u64) -> Value {
+        json!({"session": session, "messages": q("Which functions read files from the disk, and which of them also write?"),
+               "reasoning_effort": "low", "max_tokens": max_tokens, "temperature": 0})
+    }
+
+    /// Runs `body` for a client that is there for the first `n` times it is asked (Engine::run's
+    /// `here`), and whose events all go out.
+    fn leaving(e: &mut Engine, body: &Value, n: usize) -> Reply {
+        let req = crate::openai::request(body).unwrap();
+        let asked = Cell::new(0);
+        let here = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= n
+        };
+        e.run(&req, &mut |_| true, &here).unwrap()
+    }
+
+    #[test]
+    fn a_prefill_in_chunks_is_one_prefill() {
+        // the same logits, bit for bit, the same caches and the same drafts, from an empty cache,
+        // one it continues, and one that goes back to its checkpoint
+        let e = tiny_drafting();
+        let (m, d) = (&e.muse, e.drafter.as_ref().unwrap());
+        let a: Vec<u32> = (0..37).map(|i| (i * 53 % 251) as u32 + 1).collect();
+        let b: Vec<u32> = a.iter().copied().chain((0..9).map(|i| (i * 7 % 200) as u32 + 3)).collect();
+        let c: Vec<u32> = a.iter().copied().chain((0..23).map(|i| (i * 11 % 190) as u32 + 5)).collect();
+        let run = |chunked: bool| {
+            let (mut cache, mut dc) = (m.new_cache(512, KvType::F32), d.new_cache());
+            let (mut out, mut last) = (vec![], vec![]);
+            for ids in [&a, &b, &c] {
+                let mut tap = d.context(&mut dc, ids.len().saturating_sub(d.cfg.sliding_window));
+                let (l, kept) = if chunked {
+                    prefill_chunks(m, &mut cache, ids, Some(&mut tap as &mut dyn Tap), &mut || true).unwrap().unwrap()
+                } else {
+                    m.prefill_tap(&mut cache, ids, Some(&mut tap as &mut dyn Tap)).unwrap()
+                };
+                drop(tap);
+                let bits: Vec<u32> = l.iter().map(|x| x.to_bits()).collect();
+                out.push((bits, kept, cache.tokens.clone(), dc.tokens().to_vec(), dc.valid_from()));
+                last = l;
+            }
+            let (gen, st) = muse::spec::decode_each(m, d, &mut cache, &mut dc, argmax(&last), 12, e.draft_k, &mut |_| true).unwrap();
+            (out, gen, st.proposed, st.accepted)
+        };
+        let (one, chunks) = (run(false), run(true));
+        for (i, (x, y)) in one.0.iter().zip(&chunks.0).enumerate() {
+            assert!(x == y, "prompt {i}: kept {} and {}, tokens {} and {}", x.1, y.1, x.2.len(), y.2.len());
+        }
+        // b continued a; c went back to the checkpoint where b left a
+        assert_eq!((one.0[1].1, one.0[2].1), (37, 37));
+        assert_eq!((one.1, one.2, one.3), (chunks.1, chunks.2, chunks.3));
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_prefill_stops_it_and_a_retry_resumes() {
+        // no snapshots: the prompt runs in 4-token chunks from token 0, and the client is there
+        // for 3 checks, so 4 chunks run
+        let mut e = tiny();
+        e.max_snapshots = 0;
+        let body = long("a", 8);
+        let r = leaving(&mut e, &body, 3);
+        assert_eq!((r.timings["client_left"].clone(), r.timings["client_left_in"].clone()), (json!(true), json!("prefill")));
+        assert_eq!((r.completion_tokens, r.timings["prompt_n"].clone()), (0, json!(16)));
+        assert!(r.prompt_tokens > 24, "{}", r.prompt_tokens);
+        let s = &e.sessions["a"];
+        assert_eq!(s.cache.tokens.len(), 16);
+        // the request didn't become a turn
+        assert!(s.messages.is_empty() && s.transcript.is_empty());
+        // sent again, it goes on from those 16 tokens and gives the tokens a fresh engine gives
+        let again = e.complete(&body).unwrap();
+        assert_eq!(again["timings"]["cache_n"], json!(16));
+        let mut f = tiny();
+        f.max_snapshots = 0;
+        f.complete(&body).unwrap();
+        assert_eq!(e.sessions["a"].transcript, f.sessions["a"].transcript);
+    }
+
+    #[test]
+    fn with_the_drafter_a_retry_after_leaving_drafts_as_a_fresh_request_does() {
+        // the drafter's cache kept up with the chunks that ran: the retry drafts and accepts the same
+        let mut e = tiny_drafting();
+        let body = long("a", 24);
+        let r = leaving(&mut e, &body, 2);
+        assert_eq!(r.timings["client_left_in"], json!("prefill"));
+        let again = leaving(&mut e, &body, usize::MAX);
+        assert_eq!(again.timings["cache_n"], json!(12));
+        let mut f = tiny_drafting();
+        let fresh = leaving(&mut f, &body, usize::MAX);
+        for k in ["draft_n", "draft_n_accepted", "draft_steps"] {
+            assert_eq!(again.timings[k], fresh.timings[k], "{k}");
+        }
+        assert!(fresh.timings["draft_n"].as_u64().unwrap() > 0);
+        assert_eq!(e.sessions["a"].transcript, f.sessions["a"].transcript);
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_decode_is_noticed_at_the_next_token() {
+        // the sink takes every event, so only `here` can stop decoding, as for the tokens of a
+        // tool call's body, which send nothing: the client leaves once prefill is done
+        let body = long("a", 16);
+        let mut f = tiny();
+        let req = crate::openai::request(&body).unwrap();
+        let asked = Cell::new(0);
+        let whole = f.run(&req, &mut |_| true, &|| {
+            asked.set(asked.get() + 1);
+            true
+        });
+        let whole = whole.unwrap();
+        assert!(whole.completion_tokens >= 2, "{}", whole.completion_tokens);
+        assert_eq!(whole.timings["client_left_in"], Value::Null);
+        // asked once per token while decoding; the rest were prefill's chunks
+        let in_prefill = asked.get() - whole.completion_tokens;
+        let mut e = tiny();
+        let r = leaving(&mut e, &body, in_prefill);
+        assert_eq!((r.timings["client_left_in"].clone(), r.completion_tokens), (json!("decode"), 1));
+        // the session keeps the reply so far, as before
+        assert_eq!(e.sessions["a"].transcript.len(), r.prompt_tokens + 1);
     }
 }

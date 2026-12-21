@@ -304,7 +304,18 @@ With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` 
 plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing), and
 `spec_policy` gives the server's policy.
 
-Tests (42, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+A client that hangs up stops its request. The server asks whether the client is still there
+between prefill chunks (512 tokens on Muse: 4 to 7 s each at R5's rates, from empty to 128k) and
+after every decoded token. Before, it asked only when it had something to send, so a long prefill
+ran to its end with no one waiting, and so did a tool call's body. A prefill the client left keeps
+the chunks it ran in the session's cache, and a retry of the same prompt starts from there. The
+session's conversation stays as it was, and the reply is empty, with `timings.client_left_in`
+"prefill". A client that leaves during decode leaves the reply so far in the session
+(`client_left_in` "decode"), as before. The server logs each one on stderr. A proxy between
+client and server has to close its own connection to the server when its client leaves, or the
+server never sees it.
+
+Tests (47, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -331,7 +342,15 @@ Tests (42, on the real tokenizer and a tiny model; each change has a planted bug
   and `--spec-policy` ignored;
 - a request without a seed draws one from the OS and echoes it, and the echoed seed repeats the
   reply. Of 2 planted bugs, both fail: the seed from the request count, and echoing only a seed
-  the request sent.
+  the request sent;
+- a client that leaves during prefill stops it before the next chunk, the request doesn't become
+  a turn, and a retry resumes from the chunks that ran and gives a fresh engine's tokens (with
+  the drafter, its drafts too); one that leaves during decode is noticed at the next token, even
+  one that sends nothing; a hang-up closes its request on both APIs, streamed or not; a prefill
+  in chunks gives one prefill's logits bit for bit, and its caches. Of 5 planted bugs, all 5 fail:
+  no check between chunks, the left request recorded as a turn, no check per token, the
+  drafter's tap dropped after the first chunk, and a handler that waits for the engine in a
+  detached task.
 
 ## R7: muse-bench
 

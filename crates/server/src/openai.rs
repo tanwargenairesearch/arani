@@ -236,7 +236,7 @@ mod tests {
         let reply = e.run(&req, &mut |ev| {
             chunks.extend(s.event(&ev));
             true
-        });
+        }, &|| true);
         let reply = reply.unwrap();
         chunks.extend(s.done(&reply));
         let (m, finish, usage) = assemble(&chunks);
