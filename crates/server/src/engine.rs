@@ -14,11 +14,22 @@ use serde_json::{json, Value};
 
 use crate::reply::{Builder, Call, Delta};
 
-/// Defaults: a snapshot point is at least this many tokens in, and this many snapshots are kept
-/// (each holds the sliding-window rings plus the global layers' rows so far, ~155 MB at 4k tokens
-/// on Muse).
+/// Defaults: a snapshot point is at least this many tokens in, and this many snapshots are kept,
+/// of at most this many bytes in all. Each holds the sliding-window rings (98 MiB on Muse) plus the
+/// global layers' rows so far (13 KiB a token): ~150 MiB at 4k tokens, 1.8 GiB at 139k, so the
+/// count alone would allow 7 GiB.
 pub const MIN_SNAPSHOT: usize = 256;
 pub const MAX_SNAPSHOTS: usize = 4;
+pub const MAX_SNAPSHOT_BYTES: usize = 2 << 30;
+
+/// The bytes of a snapshot at position `n` of a cache of `max_len` positions (Cache::snapshot):
+/// every sliding-window layer's whole ring, and the global layers' first n rows, of K and V.
+fn snapshot_size(muse: &Muse, kv: KvType, max_len: usize, n: usize) -> usize {
+    let c = &muse.cfg;
+    let row = 2 * c.num_kv_heads * c.head_dim * kv.size();
+    let ring = (c.sliding_window + muse.chunk).min(max_len);
+    c.global.iter().map(|&g| row * if g { n } else { ring }).sum()
+}
 
 /// The reasoning effort of a request that names none.
 pub const DEFAULT_EFFORT: &str = "high";
@@ -222,6 +233,8 @@ pub struct Engine {
     pub max_sessions: usize,
     /// snapshots kept (least recently used goes first; 0: none taken)
     pub max_snapshots: usize,
+    /// their bytes in all; a snapshot larger than this is not taken
+    pub max_snapshot_bytes: usize,
     /// a snapshot point must be at least this many tokens in
     pub min_snapshot: usize,
     /// today's date, YYYY-MM-DD, read when a session starts (tests set the clock)
@@ -552,6 +565,7 @@ impl Engine {
             kv,
             max_sessions,
             max_snapshots: MAX_SNAPSHOTS,
+            max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             min_snapshot: MIN_SNAPSHOT,
             today: chat::today,
             transcript: Transcript::Own,
@@ -708,7 +722,8 @@ impl Engine {
             let shared = others.chain(self.snapshots.iter().map(|(s, _)| &s.tokens)).map(|t| lcp(t, &ids)).max().unwrap_or(0);
             points.push(shared);
             points.extend(system);
-            points.retain(|&p| p >= self.min_snapshot && p > base && p < ids.len());
+            let fits = |p| snapshot_size(&self.muse, self.kv, self.max_context, p) <= self.max_snapshot_bytes;
+            points.retain(|&p| p >= self.min_snapshot && p > base && p < ids.len() && fits(p));
             points.sort_unstable();
             points.dedup();
         }
@@ -741,7 +756,12 @@ impl Engine {
             logits = l;
             reused.get_or_insert(r);
             if p < ids.len() {
-                if self.snapshots.len() >= self.max_snapshots {
+                // room by count and by bytes, the least recently used going first
+                let size = snapshot_size(muse, self.kv, self.max_context, p);
+                while !self.snapshots.is_empty()
+                    && (self.snapshots.len() >= self.max_snapshots
+                        || self.snapshots.iter().map(|(s, _)| s.bytes()).sum::<usize>() + size > self.max_snapshot_bytes)
+                {
                     let oldest = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].1).unwrap();
                     self.snapshots.remove(oldest);
                 }
@@ -1518,6 +1538,36 @@ pub(crate) mod tests {
         let r = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
         assert_eq!(timing(&r, "snapshots_taken"), json!([]));
         assert_eq!(cached(&r), 0);
+    }
+
+    #[test]
+    fn snapshots_stay_within_their_byte_cap() {
+        // a snapshot's global rows grow with its prefix, so the count alone doesn't bound the bytes.
+        // a's system block, then b's points (another system message, perhaps a shared start too)
+        let b = || ask("b", &[json!({"role": "system", "content": "You answer questions about this repository's files, briefly."}),
+                              json!({"role": "user", "content": "Which file is longest?"})]);
+        let mut e = tiny();
+        e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
+        e.complete(&b()).unwrap();
+        let sizes: Vec<usize> = e.snapshots.iter().map(|(s, _)| s.bytes()).collect();
+        assert!(sizes.len() >= 2, "{sizes:?}");
+        for (s, _) in &e.snapshots {
+            assert_eq!(snapshot_size(&e.muse, e.kv, e.max_context, s.tokens.len()), s.bytes());
+        }
+        let total: usize = sizes.iter().sum();
+        // room for all but a's: a's goes, though the count allows 4
+        let mut e = tiny();
+        e.max_snapshot_bytes = total - 1;
+        e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
+        let r = e.complete(&b()).unwrap();
+        assert_eq!(e.snapshots.len(), sizes.len() - 1);
+        assert_eq!(timing(&r, "snapshot_bytes"), json!(total - sizes[0]));
+        // a snapshot larger than the cap is not taken
+        let mut e = tiny();
+        e.max_snapshot_bytes = sizes[0] - 1;
+        let r = e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
+        assert_eq!(timing(&r, "snapshots_taken"), json!([]));
+        assert!(e.snapshots.is_empty());
     }
 
     #[test]

@@ -247,7 +247,8 @@ Prefix hygiene:
   midnight.
 - A fresh prompt's system block (system message, tools, effort) is snapshotted where it ends, so
   later conversations with the same setup start from there, in any session. `--snapshots N` sets
-  how many are kept (default 4; 0 turns them off).
+  how many are kept (default 4; 0 turns them off), and `--snapshot-max-gib G` their size in all
+  (default 2): the least recently used go first, and one larger than that is not taken.
 - Every prompt's end is checkpointed (`Cache::checkpoint`), so a next prompt that leaves the reply
   out rewinds there. `timings.checkpoint_ms` gives the copy's time.
 
@@ -260,6 +261,15 @@ Measured on M4 Pro with `muse-bench requests` on the 30 BFCL first prompts (130,
 
 In `muse-bench tasks` with the drafter, `checkpoint_ms` has a median of 1.6 ms and a maximum of
 9.8 ms: 0.04% of prefill and decode.
+
+Snapshots live in CPU memory. Each holds the sliding-window rings (98 MiB) and the global layers'
+rows up to its point (13 KiB a token): 131 MiB at 2.6k tokens, 150 MiB at 4k, 1.8 GiB at 139k, so
+four could take 7 GiB without the byte cap. `timings.snapshot_bytes` gives what all held snapshots
+take. In the runs above they came to at most 0.63 GiB (BFCL first prompts) and 0.43 GiB
+(`muse-bench tasks`). In phase C's block E (drafted `muse-bench tasks` at T 0, 3 runs, engine
+bd2b950 with server 3701ad9), the server's peak footprint was 6.63 GiB against 6.43 in phase B,
+with `kv_bytes` unchanged at 1.82 GiB. What the snapshots bought: 16,511 prompt tokens prefilled
+instead of 18,550, and a drafted time to first token of 5.13 s instead of 5.63.
 
 Switches for experiments:
 - `--transcript client` renders every prompt from the client's messages, as llama.cpp does.
@@ -290,7 +300,7 @@ With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` 
 plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing), and
 `spec_policy` gives the server's policy.
 
-Tests (40, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (41, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -301,6 +311,8 @@ Tests (40, on the real tokenizer and a tiny model; each change has a planted bug
 - user messages are written as the template writes them;
 - a session keeps its date; a new conversation starts from the system block's snapshot;
 - a new session starts empty in the caches of the one it evicts, and decodes as in a fresh engine;
+- snapshots stay within their byte cap, the least recently used going first, and the size the
+  server counts before taking one is what it holds;
 - routing finds a conversation's session, and a prompt-end checkpoint serves a client that drops
   the reply;
 - with reuse off every prompt is prefilled whole, and `--check-reuse` finds reuse equal to a

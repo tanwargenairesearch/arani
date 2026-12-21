@@ -2,7 +2,8 @@
 //! Messages API.
 //!
 //!     muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
-//!                 [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+//!                 [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
+//!                 [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
 //!                 [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
 //!                 [--check-reuse] [--log FILE]
 //!
@@ -24,8 +25,8 @@
 //! place of the least recently used (--sessions sets how many). A session's prompts all carry the
 //! date it started. A fresh prompt's system block (system message, tools, effort) is snapshotted
 //! where it ends, so later conversations with the same setup start there, in any session;
-//! --snapshots sets how many are kept (0: none). Every prompt's end is checkpointed, so a next
-//! prompt that leaves the reply out rewinds there.
+//! --snapshots sets how many are kept (0: none), --snapshot-max-gib their size in all. Every
+//! prompt's end is checkpointed, so a next prompt that leaves the reply out rewinds there.
 //!
 //! For experiments: --transcript client renders every prompt from the client's messages, as
 //! llama.cpp does, instead of continuing the session's own tokens; --prefix-reuse off prefills
@@ -89,6 +90,7 @@ struct Args {
     kv: muse::KvType,
     sessions: usize,
     snapshots: usize,
+    snapshot_bytes: usize,
     prefill: muse::Prefill,
     draft: Option<PathBuf>,
     draft_k: usize,
@@ -101,7 +103,8 @@ struct Args {
 }
 
 const USAGE: &str = "muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
-            [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+            [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
+            [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
             [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
             [--check-reuse] [--log FILE]";
 
@@ -113,6 +116,7 @@ fn args() -> Result<Args> {
         kv: muse::KvType::BF16,
         sessions: 2,
         snapshots: engine::MAX_SNAPSHOTS,
+        snapshot_bytes: engine::MAX_SNAPSHOT_BYTES,
         prefill: muse::Prefill::F16,
         draft: None,
         draft_k: 7,
@@ -132,6 +136,7 @@ fn args() -> Result<Args> {
             "--max-context" => a.max_context = val()?.parse()?,
             "--sessions" => a.sessions = val()?.parse()?,
             "--snapshots" => a.snapshots = val()?.parse()?,
+            "--snapshot-max-gib" => a.snapshot_bytes = (val()?.parse::<f64>()? * (1u64 << 30) as f64) as usize,
             "--draft" => a.draft = Some(PathBuf::from(val()?)),
             "--prefill" => {
                 a.prefill = match val()?.as_str() {
@@ -230,6 +235,7 @@ async fn main() -> Result<()> {
     eng.draft_k = a.draft_k;
     eng.spec_adaptive = a.spec_adaptive;
     eng.max_snapshots = a.snapshots;
+    eng.max_snapshot_bytes = a.snapshot_bytes;
     eng.transcript = a.transcript;
     eng.prefix_reuse = a.prefix_reuse;
     eng.check_reuse = a.check_reuse;
