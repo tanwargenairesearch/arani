@@ -3,7 +3,8 @@
 //!
 //!     muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
 //!                 [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
-//!                 [--transcript own|client] [--prefix-reuse on|off] [--check-reuse] [--log FILE]
+//!                 [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
+//!                 [--check-reuse] [--log FILE]
 //!
 //! POST /v1/chat/completions takes OpenAI chat requests, tools and `stream` included, plus
 //! "session". POST /v1/messages takes Anthropic Messages requests (Claude Code's), streamed or not,
@@ -36,9 +37,12 @@
 //! picked, "prefix_reason": why the prompt did or didn't continue the transcript, and more) next to
 //! "usage" (with cached tokens); streams carry them on the last chunk or message_delta. One engine
 //! thread owns the GPU; requests queue for it (timings.queue_ms). With --draft (Meta's DFlash-2
-//! drafter, Muse-Glimmer-1.5-30B-INT4-assistant), greedy requests (temperature 0) decode
-//! speculatively: the same tokens, several per forward; "timings" then counts drafts made and
-//! accepted.
+//! drafter, Muse-Glimmer-1.5-30B-INT4-assistant), requests decode speculatively, several tokens per
+//! forward: greedy ones give the same tokens, sampled ones the same distribution as plain sampling
+//! (muse::spec::decode_each_sampled, which takes plain steps while drafting loses: --spec-policy
+//! adaptive; `always` drafts at every step, so a seeded sampled reply repeats exactly, its choices
+//! no longer depending on step times); "timings" then counts drafts made and accepted, and the steps
+//! that drafted or didn't.
 
 mod anthropic;
 mod engine;
@@ -89,6 +93,7 @@ struct Args {
     draft: Option<PathBuf>,
     draft_k: usize,
     draft_block: usize,
+    spec_adaptive: bool,
     transcript: Transcript,
     prefix_reuse: bool,
     check_reuse: bool,
@@ -97,7 +102,8 @@ struct Args {
 
 const USAGE: &str = "muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
             [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
-            [--transcript own|client] [--prefix-reuse on|off] [--check-reuse] [--log FILE]";
+            [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
+            [--check-reuse] [--log FILE]";
 
 fn args() -> Result<Args> {
     let mut a = Args {
@@ -111,6 +117,7 @@ fn args() -> Result<Args> {
         draft: None,
         draft_k: 7,
         draft_block: 8,
+        spec_adaptive: true,
         transcript: Transcript::Own,
         prefix_reuse: true,
         check_reuse: false,
@@ -154,6 +161,13 @@ fn args() -> Result<Args> {
                     "on" => true,
                     "off" => false,
                     r => bail!("--prefix-reuse is on or off, not {r}"),
+                }
+            }
+            "--spec-policy" => {
+                a.spec_adaptive = match val()?.as_str() {
+                    "adaptive" => true,
+                    "always" => false,
+                    p => bail!("--spec-policy is adaptive or always, not {p}"),
                 }
             }
             "--check-reuse" => a.check_reuse = true,
@@ -214,6 +228,7 @@ async fn main() -> Result<()> {
     let mut eng = engine::Engine::new(muse, chat, a.max_context, a.kv, a.sessions);
     eng.drafter = drafter;
     eng.draft_k = a.draft_k;
+    eng.spec_adaptive = a.spec_adaptive;
     eng.max_snapshots = a.snapshots;
     eng.transcript = a.transcript;
     eng.prefix_reuse = a.prefix_reuse;

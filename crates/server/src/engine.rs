@@ -2,13 +2,14 @@
 //! Runs on one thread, which owns the GPU. It knows no wire format: openai.rs and anthropic.rs turn
 //! requests into a `Request` and the `Reply` and its `Event`s back into JSON and server-sent events.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use chat::{esc, esc_attr, esc_header, Chat, Render, NEXT_ASSISTANT};
-use muse::{argmax, Cache, DraftCache, Drafter, KvType, Muse, Snapshot, Tap};
+use muse::{argmax, Cache, DraftCache, Drafter, KvType, Muse, Sampling, Snapshot, SpecPolicy, Tap};
 use serde_json::{json, Value};
 
 use crate::reply::{Builder, Call, Delta};
@@ -207,9 +208,14 @@ impl Reply {
 
 pub struct Engine {
     pub muse: Muse,
-    /// with a drafter, greedy requests decode speculatively, up to draft_k drafts per step
+    /// with a drafter, every request decodes speculatively, up to draft_k drafts per step: greedy
+    /// ones as muse::spec::decode_each, sampled ones as decode_each_sampled (the same law as plain
+    /// sampling; its SpecPolicy, one per session, takes plain steps while drafting loses)
     pub drafter: Option<Drafter>,
     pub draft_k: usize,
+    /// false (--spec-policy always): sampled decoding drafts at every step, so a seed repeats a reply
+    /// (the adaptive policy's choices depend on step times, and change which uniforms are drawn)
+    pub spec_adaptive: bool,
     pub chat: Arc<Chat>,
     pub max_context: usize,
     pub kv: KvType,
@@ -251,6 +257,9 @@ struct Session {
     /// "Current date:" in every prompt this session renders, fixed when it starts: a new date
     /// would change the system block's 30th token and miss every cache and snapshot
     date: String,
+    /// when sampled decoding drafts (muse::SpecPolicy): it learns acceptance and step times across
+    /// the session's requests
+    policy: SpecPolicy,
     last_used: u64,
 }
 
@@ -496,52 +505,39 @@ fn compare(ours: &[f32], fresh: &[f32]) -> (bool, f32, f32, f32) {
     (argmax(ours) == argmax(fresh), diff, top - second, scale)
 }
 
+/// A request's token choice: greedy at temperature <= 0, else muse's Sampling (temperature, then
+/// top-k, then top-p), the one definition plain and speculative decoding share. Uniforms come from
+/// xorshift64*, seeded by the request. `seconds`: time spent choosing (see timings.sample_ms).
 struct Sampler {
-    temperature: f32,
-    top_p: f32,
-    top_k: usize,
+    sampling: Option<Sampling>,
     state: u64,
+    seconds: f64,
 }
 
 impl Sampler {
-    fn next_f32(&mut self) -> f32 {
-        // xorshift64*
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        ((self.state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / (1u64 << 24) as f32
+    fn new(temperature: f32, top_k: usize, top_p: f32, seed: u64) -> Self {
+        let sampling = (temperature > 0.0).then_some(Sampling { temperature, top_k, top_p });
+        Self { sampling, state: seed.max(1), seconds: 0.0 }
     }
 
-    fn sample(&mut self, logits: &[f32]) -> u32 {
-        if self.temperature <= 0.0 {
-            return argmax(logits);
-        }
-        let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
-        let k = self.top_k.clamp(1, logits.len());
-        idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-        idx.truncate(k);
-        idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-        let m = logits[idx[0] as usize];
-        let p: Vec<f32> = idx.iter().map(|&i| ((logits[i as usize] - m) / self.temperature).exp()).collect();
-        let total: f32 = p.iter().sum();
-        let (mut keep, mut acc) = (0, 0.0);
-        while keep < p.len() {
-            acc += p[keep] / total;
-            keep += 1;
-            if acc >= self.top_p {
-                break;
-            }
-        }
-        let mass: f32 = p[..keep].iter().sum();
-        let mut r = self.next_f32() * mass;
-        for i in 0..keep {
-            r -= p[i];
-            if r <= 0.0 {
-                return idx[i];
-            }
-        }
-        idx[keep - 1]
+    /// The token for a row of logits: its argmax, or a draw from the sampling distribution.
+    fn pick(&mut self, logits: &[f32]) -> u32 {
+        let t = Instant::now();
+        let tok = match self.sampling {
+            None => argmax(logits),
+            Some(s) => muse::spec::sample(&s.dist(logits), uniform(&mut self.state)),
+        };
+        self.seconds += t.elapsed().as_secs_f64();
+        tok
     }
+}
+
+/// A uniform in [0, 1) from xorshift64* (53 bits).
+fn uniform(state: &mut u64) -> f64 {
+    *state ^= *state >> 12;
+    *state ^= *state << 25;
+    *state ^= *state >> 27;
+    (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl Engine {
@@ -550,6 +546,7 @@ impl Engine {
             muse,
             drafter: None,
             draft_k: 7,
+            spec_adaptive: true,
             chat: Arc::new(chat),
             max_context,
             kv,
@@ -584,8 +581,9 @@ impl Engine {
             let draft = self.drafter.as_ref().map(Drafter::new_cache);
             let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
             let date = (self.today)();
+            let policy = SpecPolicy { adaptive: self.spec_adaptive, ..SpecPolicy::default() };
             self.sessions
-                .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], prompt_len: 0, setup, date, last_used: 0 });
+                .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], prompt_len: 0, setup, date, policy, last_used: 0 });
         }
         self.sessions.get_mut(name).unwrap().last_used = self.clock;
         evicted
@@ -651,12 +649,8 @@ impl Engine {
     pub fn run(&mut self, req: &Request, sink: &mut dyn FnMut(Event) -> bool) -> Result<Reply> {
         let queue_ms = req.received.elapsed().as_secs_f64() * 1e3;
         let (name, route, evicted) = self.route(req)?;
-        let mut sampler = Sampler {
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            state: req.seed.unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D).max(1),
-        };
+        let seed = req.seed.unwrap_or(self.calls.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66D);
+        let mut sampler = Sampler::new(req.temperature, req.top_k, req.top_p, seed);
         self.calls += 1;
         let n = self.calls;
         let stop = self.muse.cfg.eos_token_ids.clone();
@@ -774,8 +768,8 @@ impl Engine {
         let mut stats = None;
         let mut kept: Vec<Vec<f32>> = vec![];
         let gen = match (drafter, sess.draft.as_mut()) {
-            (Some(d), Some(dc)) if sampler.temperature <= 0.0 => {
-                let first = argmax(&logits);
+            (Some(d), Some(dc)) => {
+                let first = sampler.pick(&logits);
                 let mut failed = None;
                 let mut on_token = |t: u32| match hand(t) {
                     Ok(go) => go && !stop.contains(&t),
@@ -784,7 +778,36 @@ impl Engine {
                         false
                     }
                 };
-                let (gen, st) = muse::spec::decode_each(muse, d, &mut sess.cache, dc, first, max_new, self.draft_k, &mut on_token)?;
+                let (gen, st) = match sampler.sampling {
+                    None => muse::spec::decode_each(muse, d, &mut sess.cache, dc, first, max_new, self.draft_k, &mut on_token)?,
+                    Some(s) => {
+                        // the rows a verify step reads (only as far as it gets), timed into sample_ms
+                        let spent = Cell::new(0.0);
+                        let dist = |row: &[f32]| {
+                            let t = Instant::now();
+                            let p = s.dist(row);
+                            spent.set(spent.get() + t.elapsed().as_secs_f64());
+                            p
+                        };
+                        let state = &mut sampler.state;
+                        let (k, policy) = (self.draft_k, &mut sess.policy);
+                        let out = muse::spec::decode_each_sampled(
+                            muse,
+                            d,
+                            &mut sess.cache,
+                            dc,
+                            first,
+                            max_new,
+                            k,
+                            &dist,
+                            &mut || uniform(state),
+                            policy,
+                            &mut on_token,
+                        )?;
+                        sampler.seconds += spent.get();
+                        out
+                    }
+                };
                 if let Some(e) = failed {
                     return Err(e);
                 }
@@ -794,7 +817,7 @@ impl Engine {
             (d, mut dc) => {
                 let mut gen = vec![];
                 loop {
-                    let tok = sampler.sample(&logits);
+                    let tok = sampler.pick(&logits);
                     gen.push(tok);
                     let go = hand(tok)?;
                     if stop.contains(&tok) || gen.len() >= max_new || !go {
@@ -879,6 +902,7 @@ impl Engine {
                 // the arm: whose transcript, and whether the cache is reused at all
                 "transcript": self.transcript.name(),
                 "prefix_reuse": reuse,
+                "spec_policy": if self.spec_adaptive { "adaptive" } else { "always" },
                 "effort": req.setup.effort,
                 "effort_requested": req.effort_requested,
                 "continued_transcript": extends,
@@ -898,11 +922,17 @@ impl Engine {
                 "client_left": client_left,
                 // tool calls the model wrote that didn't parse (sent with empty arguments)
                 "tool_call_errors": call_errors,
-                // speculative decoding (llama.cpp's names, plus steps and drafting time)
+                // speculative decoding (llama.cpp's names, plus steps and drafting time): steps that
+                // drafted, and steps of the speculative loop that didn't (SpecPolicy's plain steps
+                // while drafting loses, or no room left for drafts)
                 "draft_n": drafted,
                 "draft_n_accepted": accepted,
-                "draft_steps": stats.as_ref().map_or(0, |s| s.steps()),
+                "draft_steps": stats.as_ref().map_or(0, |s| s.drafting_steps()),
+                "plain_steps": stats.as_ref().map_or(0, |s| s.steps() - s.drafting_steps()),
                 "draft_ms": draft_ms,
+                // choosing tokens from logits on the CPU: argmax, or Sampling::dist and the draw (each
+                // verify row read under sampled speculation included; decode_each's argmax is not)
+                "sample_ms": sampler.seconds * 1e3,
             }),
         };
         let sess = self.sessions.get_mut(&name).unwrap();
@@ -1219,18 +1249,21 @@ pub(crate) mod tests {
     #[test]
     fn sampling() {
         let logits = [0.0f32, 3.0, 2.9, -5.0];
-        let mut greedy = Sampler { temperature: 0.0, top_p: 1.0, top_k: 4, state: 1 };
-        assert_eq!(greedy.sample(&logits), 1);
-        let mut s = Sampler { temperature: 1.0, top_p: 1.0, top_k: 4, state: 7 };
+        let mut greedy = Sampler::new(0.0, 4, 1.0, 1);
+        assert_eq!(greedy.pick(&logits), 1);
+        let mut s = Sampler::new(1.0, 4, 1.0, 7);
         let mut n = [0; 4];
         for _ in 0..4000 {
-            n[s.sample(&logits) as usize] += 1;
+            n[s.pick(&logits) as usize] += 1;
         }
         assert!(n[3] < 5 && n[1] > n[2] && n[2] > 1000 && n[0] > 50, "{n:?}");
-        let mut top2 = Sampler { temperature: 1.0, top_p: 1.0, top_k: 2, state: 7 };
-        assert!((0..500).all(|_| matches!(top2.sample(&logits), 1 | 2)));
-        let mut nucleus = Sampler { temperature: 1.0, top_p: 0.5, top_k: 4, state: 7 };
-        assert!((0..500).all(|_| nucleus.sample(&logits) == 1));
+        assert!(s.seconds > 0.0);
+        let mut top2 = Sampler::new(1.0, 2, 1.0, 7);
+        assert!((0..500).all(|_| matches!(top2.pick(&logits), 1 | 2)));
+        let mut nucleus = Sampler::new(1.0, 4, 0.5, 7);
+        assert!((0..500).all(|_| nucleus.pick(&logits) == 1));
+        let mut state = 9;
+        assert!((0..10_000).map(|_| uniform(&mut state)).all(|u| (0.0..1.0).contains(&u)));
     }
 
     #[test]
@@ -1355,6 +1388,22 @@ pub(crate) mod tests {
         e.min_snapshot = 16;
         e.today = || "2031-01-01".into();
         e
+    }
+
+    /// tiny() with the tiny DFlash drafter (3 drafts per step at its chunk of 4), and no snapshots:
+    /// every session prefills its prompt the same way, so equal tokens can be asked of them.
+    fn tiny_drafting() -> Engine {
+        let mut e = tiny();
+        e.max_snapshots = 0;
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny_int4/drafter");
+        e.drafter = Some(Drafter::load(&e.muse, &dir).unwrap());
+        e
+    }
+
+    /// A request in its own session for a sampling test: no tools, a fixed seed.
+    fn sampled(session: &str, temperature: f64, top_k: u64) -> Value {
+        json!({"session": session, "messages": q("Which functions read files from the disk?"), "reasoning_effort": "low",
+               "max_tokens": 24, "temperature": temperature, "top_k": top_k, "top_p": 1.0, "seed": 3})
     }
 
     fn ask(session: &str, messages: &[Value]) -> Value {
@@ -1529,6 +1578,52 @@ pub(crate) mod tests {
         let want = e.chat.encode(&e.chat.render(&Value::Array(m2.clone()), Some(&tools), &opts).unwrap()).unwrap();
         let n = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
         assert_eq!(e.sessions["s"].transcript[..n], want[..]);
+    }
+
+    #[test]
+    fn sampled_requests_decode_speculatively_from_the_same_sampler() {
+        // top-k 1 makes sampling one-hot: every draw is the argmax, so a sampled request gives the
+        // greedy tokens exactly, through decode_each_sampled with a drafter and through the plain
+        // loop without one; only the drafter's case speculates
+        let mut e = tiny_drafting();
+        let g = e.complete(&sampled("greedy", 0.0, 64)).unwrap();
+        let s = e.complete(&sampled("one-hot", 1.0, 1)).unwrap();
+        assert_eq!(e.sessions["greedy"].transcript, e.sessions["one-hot"].transcript);
+        assert_eq!(timing(&s, "spec_policy"), "adaptive");
+        for r in [&g, &s] {
+            assert!(timing(r, "draft_steps").as_u64().unwrap() > 0, "{}", r["timings"]);
+            assert!(timing(r, "sample_ms").as_f64().unwrap() >= 0.0);
+        }
+        let mut p = tiny();
+        p.max_snapshots = 0;
+        let pg = p.complete(&sampled("greedy", 0.0, 64)).unwrap();
+        let ps = p.complete(&sampled("one-hot", 1.0, 1)).unwrap();
+        assert_eq!(p.sessions["greedy"].transcript, p.sessions["one-hot"].transcript);
+        assert_eq!((timing(&pg, "draft_steps"), timing(&ps, "draft_steps")), (json!(0), json!(0)));
+        assert!(timing(&ps, "sample_ms").as_f64().unwrap() > 0.0);
+        // a wider sample speculates too, its steps (drafting or plain) each giving a token or more
+        let wide = e.complete(&sampled("wide", 1.0, 64)).unwrap();
+        assert!(timing(&wide, "draft_steps").as_u64().unwrap() > 0, "{}", wide["timings"]);
+        let n = timing(&wide, "draft_steps").as_u64().unwrap() + timing(&wide, "plain_steps").as_u64().unwrap();
+        assert!(n >= 1 && wide["usage"]["completion_tokens"].as_u64().unwrap() >= n);
+    }
+
+    #[test]
+    fn a_seed_repeats_a_sampled_reply_without_a_drafter_or_under_spec_policy_always() {
+        let mut p = tiny();
+        p.max_snapshots = 0;
+        p.complete(&sampled("a", 1.0, 64)).unwrap();
+        p.complete(&sampled("b", 1.0, 64)).unwrap();
+        assert_eq!(p.sessions["a"].transcript, p.sessions["b"].transcript);
+        // with a drafter, `always` drafts at every step: the uniforms drawn don't hang on step times
+        let mut e = tiny_drafting();
+        e.spec_adaptive = false;
+        let a = e.complete(&sampled("a", 1.0, 64)).unwrap();
+        let b = e.complete(&sampled("b", 1.0, 64)).unwrap();
+        assert_eq!(e.sessions["a"].transcript, e.sessions["b"].transcript);
+        assert_eq!(timing(&a, "spec_policy"), "always");
+        assert!(timing(&b, "draft_steps").as_u64().unwrap() > 0, "{}", b["timings"]);
+        assert!(!e.sessions["a"].policy.adaptive);
     }
 
     #[test]

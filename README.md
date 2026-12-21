@@ -202,8 +202,19 @@ thinking is low. Every response gives the effort it used and the one requested.
 
 Streams send reasoning and text as they decode, each tool call whole once it parses, a keepalive
 every 10 s of silence (a long prefill, a queue), and the timings at the end. A stream assembles into
-the same message as the non-streamed reply. With the drafter, `spec::decode_each` hands out each
-accepted token once.
+the same message as the non-streamed reply.
+
+With the drafter (`--draft`), every request speculates, and each accepted token is handed out once:
+- greedy requests (temperature 0) go through `spec::decode_each`, which drafts every step;
+- sampled requests go through `spec::decode_each_sampled`. A draft is kept with the probability the
+  model gives it, after temperature, top-k and top-p; otherwise the token is sampled from the rest
+  of that distribution. A sampled reply therefore has the distribution plain sampling gives.
+  `--spec-policy adaptive` (the default) takes plain steps while drafting is slower than not
+  drafting; `always` drafts every step.
+
+The sampler draws from a generator seeded by the request's `seed`. Without the drafter, or under
+`--spec-policy always`, a seed repeats a sampled reply. The adaptive policy decides from measured
+step times, so under it the same seed can take other steps and give another reply.
 
 Sessions keep a conversation's KV cache and exact token transcript. A request that names no
 `session` is routed: to the session whose conversation it continues; else to one whose cache holds
@@ -245,8 +256,11 @@ Switches for experiments:
 Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
 llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
 `tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` those the policy
+ran plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing),
+and `spec_policy` gives the server's policy.
 
-Tests (37, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (39, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -263,7 +277,11 @@ Tests (37, on the real tokenizer and a tiny model; each change has a planted bug
 - the reply builder streams what whole messages gave, commentary held until a call;
 - both APIs: streamed chunks and events add up to the reply, a Messages request is its chat
   twin, and an overlong prompt fails as Anthropic's API does;
-- greedy, top-k and top-p sampling.
+- greedy, top-k and top-p sampling;
+- a sampled request speculates, and at top-k 1 gives greedy's transcript with the drafter and
+  without; a seed repeats a sampled reply without the drafter and under `--spec-policy always`.
+  Of 3 planted bugs, all 3 fail: sampled requests decoded plain, a distribution without its top-k,
+  and `--spec-policy` ignored.
 
 ## R7: muse-bench
 
