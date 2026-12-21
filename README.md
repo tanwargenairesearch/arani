@@ -392,11 +392,11 @@ Muse checks the drafts in one forward (`spec.rs`). What the engine needed:
 | | Rust | Python (A8) |
 |---|---|---|
 | verify, 8 rows | 109 ms | 110 ms |
-| draft | 18.8 ms (13.5 ms GPU) | 17.2 ms |
+| draft | 14.7 ms (13.9 ms GPU); 18.8 ms with the top 16 picked on the CPU | 17.2 ms |
 | tokens per step, reference prompt | 4.60 | 3.85 (3 other prompts) |
 
-The CPU's 5 ms of drafting is reading the 7 × 202,048 logits for their top 16; that could move to the
-GPU. k = 15 with a block of 16 accepts more (5.75 tokens per step) but costs 193 ms to verify, so
+With the top 16 picked on the CPU, drafting took 18.8 ms, 5 ms of it reading the 7 × 202,048 logits;
+`topk` on the GPU brought it to 14.7 ms (measured 2026-12-21 on the phase B baseline, `tests/real.rs`). k = 15 with a block of 16 accepts more (5.75 tokens per step) but costs 193 ms to verify, so
 k = 7 stays the default (`--draft-k`, `--draft-block`).
 
 ## Measured on real Muse
