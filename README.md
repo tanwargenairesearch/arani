@@ -193,8 +193,12 @@ either side of 32. On real Muse it prefills 96 tok/s; MLX's kernels (below) 109,
 When a request sends back the session's messages and our last reply, followed by tool results or
 user messages, only those are tokenized and appended. The model's own tokens are never re-rendered,
 so the cache always matches. Clients rewrite replies (`null` content, re-serialized arguments), so
-the reply is compared by its text and its calls' ids, names and arguments. Any other request is
-rendered whole, and the cache still reuses its longest prefix.
+the reply is compared by its text and its calls' ids, names and arguments. The transcript's system
+block holds the tools and the reasoning strength, so a continuing request that changes either is
+rendered whole too; otherwise the model would keep the old ones. An effort the server doesn't know
+is a 400. Any other request is rendered whole, and the cache still reuses its longest prefix.
+`timings.prefix_reason` says which case applied: continued, new session, history changed, tools
+changed or effort changed.
 
 Responses carry `usage` (with `cached_tokens`) and llama.cpp-style `timings` (prefill and decode
 milliseconds and rates, KV bytes). Tool calls the model wrote badly come back with an `x_error`
@@ -204,6 +208,7 @@ Tests:
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes;
 - a changed history renders afresh;
+- a changed tool list or effort renders afresh, with the new tools or effort in the system block;
 - user messages are written as the template writes them;
 - greedy, top-k and top-p sampling.
 

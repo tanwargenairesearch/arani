@@ -4,10 +4,12 @@
 //!                 [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
 //!
 //! POST /v1/chat/completions takes OpenAI chat requests, tools included, plus two extensions:
-//! "session" (default "default") and "reasoning_effort" (low | medium | high | xhigh). A session
-//! keeps its KV cache and its exact token transcript: when the next request sends our reply back
-//! followed by tool results or user messages, only those are tokenized and prefilled. Responses
-//! carry "timings" (prefill and decode seconds and rates) next to "usage" (with cached tokens).
+//! "session" (default "default") and "reasoning_effort" (low | medium | high | xhigh; default
+//! high). A session keeps its KV cache and its exact token transcript: when the next request sends
+//! our reply back followed by tool results or user messages, with the same tools and effort, only
+//! those are tokenized and prefilled. Changed tools or effort render the conversation afresh.
+//! Responses carry "timings" (prefill and decode seconds and rates, and "prefix_reason": why the
+//! prompt did or didn't continue the transcript) next to "usage" (with cached tokens).
 //! One engine thread owns the GPU; requests queue for it. With --draft (Meta's DFlash-2 drafter,
 //! Muse-Glimmer-1.5-30B-INT4-assistant), greedy requests (temperature 0) decode speculatively:
 //! the same tokens, several per forward; "timings" then counts drafts made and accepted.
@@ -153,7 +155,8 @@ async fn complete(
     match wait.await {
         Ok(Ok(v)) => Ok(Json(v)),
         Ok(Err(e)) => {
-            let code = if e.starts_with("context_length_exceeded") { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
+            let client_error = ["context_length_exceeded", "invalid_request"].iter().any(|p| e.starts_with(p));
+            let code = if client_error { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
             Err((code, Json(json!({"error": {"message": e}}))))
         }
         Err(_) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": {"message": "engine dropped the request"}})))),

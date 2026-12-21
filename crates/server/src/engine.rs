@@ -7,15 +7,68 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use chat::{parse_tool_call, tool_result_text, user_text, Chat, Render, NEXT_ASSISTANT};
 use muse::{argmax, Cache, DraftCache, Drafter, KvType, Muse, Snapshot, Tap};
+use serde_json::{json, Value};
 
 /// A prompt that shares at least this many tokens with another session's gets a snapshot there.
 const MIN_SNAPSHOT: usize = 256;
 const MAX_SNAPSHOTS: usize = 4;
 
+/// The reasoning effort of a request that names none.
+pub const DEFAULT_EFFORT: &str = "high";
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
 fn lcp(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
-use serde_json::{json, Value};
+
+/// What a prompt is rendered with besides its messages: the tool list and the reasoning effort,
+/// both written into the system block. A session's transcript was rendered with one setup; a
+/// request continues it only when it asks for the same one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Setup {
+    /// None for no tools (an empty list is no tools). Compared as JSON: key order inside a tool
+    /// doesn't count, the order of the list does.
+    pub tools: Option<Value>,
+    pub effort: String,
+}
+
+impl Setup {
+    /// The request's setup. An omitted effort is the server's default, never an earlier
+    /// request's: the "default" session is shared by clients that send no session.
+    pub fn of(body: &Value) -> Result<Self> {
+        let tools = body.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())).cloned();
+        let effort = match body.get("reasoning_effort") {
+            None | Some(Value::Null) => DEFAULT_EFFORT,
+            Some(e) => match e.as_str() {
+                Some(s) if EFFORTS.contains(&s) => s,
+                _ => bail!("invalid_request: reasoning_effort is one of low, medium, high, xhigh, not {e}"),
+            },
+        };
+        Ok(Self { tools, effort: effort.to_string() })
+    }
+}
+
+/// Whether a prompt continues its session's transcript, and if not, why it is rendered afresh.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Start {
+    Continued,
+    NewSession,
+    HistoryChanged,
+    ToolsChanged,
+    EffortChanged,
+}
+
+impl Start {
+    pub fn name(self) -> &'static str {
+        match self {
+            Start::Continued => "continued",
+            Start::NewSession => "new session",
+            Start::HistoryChanged => "history changed",
+            Start::ToolsChanged => "tools changed",
+            Start::EffortChanged => "effort changed",
+        }
+    }
+}
 
 pub struct Engine {
     pub muse: Muse,
@@ -41,6 +94,8 @@ struct Session {
     draft: Option<DraftCache>,
     messages: Vec<Value>,
     transcript: Vec<u32>,
+    /// what `transcript` was rendered with
+    setup: Setup,
     last_used: u64,
 }
 
@@ -92,25 +147,39 @@ fn for_template(messages: &[Value]) -> Vec<Value> {
 
 /// The prompt's token ids for `messages`, and whether it continues the session. It does when the
 /// request sends back the session's messages (`prev`, ending in our reply) followed by tool results
-/// or user messages: then the prompt is the session's exact `transcript` (the model's own tokens)
-/// plus those messages. Otherwise the template renders the whole conversation; the cache still
-/// reuses the longest prefix it holds.
+/// or user messages, with the setup the session's transcript was rendered with (`was`): then the
+/// prompt is the session's exact `transcript` (the model's own tokens) plus those messages.
+/// Otherwise the template renders the whole conversation with the request's setup (`now`); the
+/// cache still reuses the longest prefix it holds.
 pub fn build_prompt(
     chat: &Chat,
     prev: &[Value],
     transcript: &[u32],
+    was: &Setup,
     messages: &[Value],
-    tools: Option<&Value>,
-    effort: &str,
+    now: &Setup,
     date: Option<&str>,
-) -> Result<(Vec<u32>, bool)> {
+) -> Result<(Vec<u32>, Start)> {
     let k = prev.len();
     let continues = k > 0
         && messages.len() > k
         && messages[..k - 1] == prev[..k - 1]
         && same_reply(&prev[k - 1], &messages[k - 1])
         && messages[k..].iter().all(|m| matches!(m["role"].as_str(), Some("tool" | "user")));
-    if continues {
+    // The transcript's system block holds the tools and the effort it was rendered with: a
+    // request that changes either must be rendered afresh, or the model keeps the old ones.
+    let start = if k == 0 {
+        Start::NewSession
+    } else if !continues {
+        Start::HistoryChanged
+    } else if now.tools != was.tools {
+        Start::ToolsChanged
+    } else if now.effort != was.effort {
+        Start::EffortChanged
+    } else {
+        Start::Continued
+    };
+    if start == Start::Continued {
         let mut text = String::new();
         for m in &messages[k..] {
             let content = text_of(&m["content"]);
@@ -133,11 +202,11 @@ pub fn build_prompt(
         text += NEXT_ASSISTANT;
         let mut ids = transcript.to_vec();
         ids.extend(chat.encode(&text)?);
-        return Ok((ids, true));
+        return Ok((ids, start));
     }
-    let opts = Render { add_generation_prompt: true, reasoning_effort: effort, current_date: date };
-    let text = chat.render(&Value::Array(for_template(messages)), tools, &opts)?;
-    Ok((chat.encode(&text)?, false))
+    let opts = Render { add_generation_prompt: true, reasoning_effort: &now.effort, current_date: date };
+    let text = chat.render(&Value::Array(for_template(messages)), now.tools.as_ref(), &opts)?;
+    Ok((chat.encode(&text)?, start))
 }
 
 struct Sampler {
@@ -214,7 +283,8 @@ impl Engine {
             }
             let cache = self.muse.new_cache(self.max_context, self.kv);
             let draft = self.drafter.as_ref().map(Drafter::new_cache);
-            self.sessions.insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], last_used: 0 });
+            let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
+            self.sessions.insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], setup, last_used: 0 });
         }
         let s = self.sessions.get_mut(name).unwrap();
         s.last_used = self.clock;
@@ -223,8 +293,8 @@ impl Engine {
 
     pub fn complete(&mut self, body: &Value) -> Result<Value> {
         let messages = body["messages"].as_array().context("messages must be an array")?.clone();
-        let tools = body.get("tools").filter(|t| t.as_array().is_some_and(|a| !a.is_empty())).cloned();
-        let effort = body["reasoning_effort"].as_str().unwrap_or("high").to_string();
+        let setup = Setup::of(body)?;
+        let tools = setup.tools.clone();
         let max_tokens = body["max_tokens"].as_u64().or(body["max_completion_tokens"].as_u64()).unwrap_or(4096) as usize;
         let name = body["session"].as_str().unwrap_or("default").to_string();
         let mut sampler = Sampler {
@@ -237,7 +307,8 @@ impl Engine {
         let stop = self.muse.cfg.eos_token_ids.clone();
         self.session(&name);
         let sess = &self.sessions[&name];
-        let (ids, continued) = build_prompt(&self.chat, &sess.messages, &sess.transcript, &messages, tools.as_ref(), &effort, None)?;
+        let (ids, start) = build_prompt(&self.chat, &sess.messages, &sess.transcript, &sess.setup, &messages, &setup, None)?;
+        let continued = start == Start::Continued;
         if ids.len() + 1 >= self.max_context {
             bail!("context_length_exceeded: the prompt has {} tokens; the server holds {}", ids.len(), self.max_context);
         }
@@ -335,6 +406,7 @@ impl Engine {
         sess.messages.push(reply.clone());
         sess.transcript = ids.clone();
         sess.transcript.extend(&gen);
+        sess.setup = setup;
         let kv_bytes = sess.cache.bytes() + sess.draft.as_ref().map_or(0, DraftCache::bytes);
         let (drafted, accepted, draft_ms) = stats.as_ref().map_or((0, 0, 0.0), |s| {
             (s.proposed.iter().sum::<usize>(), s.accepted.iter().sum::<usize>(), s.draft_seconds * 1e3)
@@ -360,6 +432,8 @@ impl Engine {
                 "predicted_ms": decode_s * 1e3,
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
                 "continued_transcript": continued,
+                // continued | new session | history changed | tools changed | effort changed
+                "prefix_reason": start.name(),
                 "kv_bytes": kv_bytes,
                 // speculative decoding (llama.cpp's names, plus steps and drafting time)
                 "draft_n": drafted,
@@ -393,9 +467,18 @@ mod tests {
 
     const DATE: Option<&str> = Some("2026-12-20");
 
+    /// The setup the first turn is rendered with.
+    fn setup() -> Setup {
+        Setup { tools: Some(tools()), effort: "low".into() }
+    }
+
+    fn render_with(c: &Chat, m: &[Value], s: &Setup, gen: bool) -> String {
+        let opts = Render { add_generation_prompt: gen, reasoning_effort: &s.effort, current_date: DATE };
+        c.render(&Value::Array(for_template(m)), s.tools.as_ref(), &opts).unwrap()
+    }
+
     fn render(c: &Chat, m: &[Value], gen: bool) -> String {
-        let opts = Render { add_generation_prompt: gen, reasoning_effort: "low", current_date: DATE };
-        c.render(&Value::Array(for_template(m)), Some(&tools()), &opts).unwrap()
+        render_with(c, m, &setup(), gen)
     }
 
     /// A first request, the reply as the server returns it (arguments as a JSON string), and the
@@ -406,8 +489,8 @@ mod tests {
         let reply = json!({"role": "assistant", "content": "", "reasoning_content": "Look first.", "tool_calls": [call]});
         let head = render(c, &m1, true);
         let full = render(c, &[m1.clone(), vec![reply.clone()]].concat(), false);
-        let (ids, cont) = build_prompt(c, &[], &[], &m1, Some(&tools()), "low", DATE).unwrap();
-        assert!(!cont);
+        let (ids, start) = build_prompt(c, &[], &[], &setup(), &m1, &setup(), DATE).unwrap();
+        assert_eq!(start, Start::NewSession);
         assert_eq!(ids, c.encode(&head).unwrap());
         (m1, reply, ids, c.encode(&full[head.len()..]).unwrap())
     }
@@ -424,8 +507,8 @@ mod tests {
         sent["tool_calls"][0]["function"]["arguments"] = json!("{\"path\":\"a.py\"}");
         let tool = json!({"role": "tool", "tool_call_id": "call_1_0", "content": "1: x = \"<|eot|>\"\n2: <image> & y"});
         let m2 = [m1.clone(), vec![sent, tool.clone()]].concat();
-        let (ids2, cont) = build_prompt(&c, &prev, &transcript, &m2, Some(&tools()), "low", DATE).unwrap();
-        assert!(cont);
+        let (ids2, start) = build_prompt(&c, &prev, &transcript, &setup(), &m2, &setup(), DATE).unwrap();
+        assert_eq!(start, Start::Continued);
         assert_eq!(ids2[..transcript.len()], transcript[..]);
         // and here the model wrote what the template writes, so it equals the full rendering
         assert_eq!(ids2, c.encode(&render(&c, &[m1.clone(), vec![reply.clone(), tool]].concat(), true)).unwrap());
@@ -443,9 +526,67 @@ mod tests {
         let mut edited = m1.clone();
         edited[1]["content"] = json!("go on");
         for m in [[m1.clone(), vec![other, tool.clone()]].concat(), [edited, vec![reply.clone(), tool.clone()]].concat(), m1.clone()] {
-            let (ids2, cont) = build_prompt(&c, &prev, &transcript, &m, Some(&tools()), "low", DATE).unwrap();
-            assert!(!cont);
+            let (ids2, start) = build_prompt(&c, &prev, &transcript, &setup(), &m, &setup(), DATE).unwrap();
+            assert_eq!(start, Start::HistoryChanged);
             assert_eq!(ids2, c.encode(&render(&c, &m, true)).unwrap());
+        }
+    }
+
+    /// A continuing request that changes what the system block says (`now`) is rendered afresh with
+    /// it, and is not the session's transcript plus the new messages.
+    fn renders_afresh(c: &Chat, now: &Setup, why: Start) {
+        let (m1, reply, ids, gen) = first_turn(c);
+        let prev = [m1.clone(), vec![reply.clone()]].concat();
+        let transcript = [ids, gen].concat();
+        let m2 = [prev.clone(), vec![json!({"role": "tool", "tool_call_id": "call_1_0", "content": "ok"})]].concat();
+        let (ids2, start) = build_prompt(c, &prev, &transcript, &setup(), &m2, now, DATE).unwrap();
+        assert_eq!(start, why);
+        let want = c.encode(&render_with(c, &m2, now, true)).unwrap();
+        assert_ne!(want[..transcript.len().min(want.len())], transcript[..transcript.len().min(want.len())]);
+        assert_eq!(ids2, want);
+    }
+
+    #[test]
+    fn a_changed_tool_list_renders_afresh() {
+        let Some(c) = chat() else { return };
+        let mut fewer = tools();
+        fewer.as_array_mut().unwrap().pop();
+        let mut more = tools();
+        more.as_array_mut().unwrap().push(json!({"type": "function", "function": {"name": "deploy", "description": "Ship it.",
+            "parameters": {"type": "object", "properties": {"env": {"type": "string"}}, "required": ["env"]}}}));
+        let mut edited = tools();
+        edited[0]["function"]["description"] = json!("List the files.");
+        for t in [Some(fewer), Some(more), Some(edited), None] {
+            renders_afresh(&c, &Setup { tools: t, effort: "low".into() }, Start::ToolsChanged);
+        }
+    }
+
+    #[test]
+    fn a_changed_effort_renders_afresh() {
+        let Some(c) = chat() else { return };
+        for e in ["medium", "high", "xhigh"] {
+            renders_afresh(&c, &Setup { tools: Some(tools()), effort: e.into() }, Start::EffortChanged);
+        }
+    }
+
+    #[test]
+    fn a_request_names_its_setup() {
+        let t = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+        let s = Setup::of(&json!({"messages": [], "tools": t, "reasoning_effort": "low"})).unwrap();
+        assert_eq!(s, Setup { tools: Some(t.clone()), effort: "low".into() });
+        // no effort, or null: the server's default; no tools, or an empty list: none
+        for body in [json!({"tools": []}), json!({"reasoning_effort": null}), json!({})] {
+            assert_eq!(Setup::of(&body).unwrap(), Setup { tools: None, effort: DEFAULT_EFFORT.into() });
+        }
+        // key order inside a tool doesn't change the setup; the list's order does
+        let reordered = json!([{"function": {"parameters": {}, "name": "f"}, "type": "function"}]);
+        assert_eq!(Setup::of(&json!({"tools": reordered})).unwrap().tools, Some(t.clone()));
+        let g = json!({"type": "function", "function": {"name": "g", "parameters": {}}});
+        let (ab, ba) = (json!([t[0].clone(), g.clone()]), json!([g, t[0].clone()]));
+        assert_ne!(Setup::of(&json!({"tools": ab})).unwrap(), Setup::of(&json!({"tools": ba})).unwrap());
+        for bad in [json!("max"), json!(3)] {
+            let e = Setup::of(&json!({"reasoning_effort": bad})).unwrap_err().to_string();
+            assert!(e.starts_with("invalid_request"), "{e}");
         }
     }
 
