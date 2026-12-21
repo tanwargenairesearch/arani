@@ -681,6 +681,71 @@ impl Drafter {
         self.block(muse, cache, &mut s, anchor, pos, 1, k, true)?;
         Ok(s.drafts.as_slice()[..k].to_vec())
     }
+
+    /// The selector walk of the last `propose`, re-scored on the CPU from what it left in the
+    /// scratch (each slot's top-K candidates and raw logits, the hidden projection) and the
+    /// codebooks: for slot e, with prev the anchor (e = 0) or drafts[e - 1], each candidate's
+    /// (token, raw logit, walk score), in the walk's candidate order, EMPTY slots left out.
+    /// `anchor` and `drafts` must be that propose's. Measurement only (sampled-walk proposals):
+    /// the walk kernel's sum is mirrored in float32 (each lane's strided partial sum, then a
+    /// butterfly over the 32 lanes, a guess at simd_sum's order), so a near-tie can still pick
+    /// differently from the GPU; a caller checks the first best score against drafts[e].
+    pub fn walk_scores(&self, anchor: u32, drafts: &[u32]) -> Result<Vec<Vec<(u32, f32, f32)>>> {
+        const EMPTY: u32 = u32::MAX; // drafter.metal's EMPTY
+        let (topk, rank) = (self.cfg.selector_top_k, self.cfg.selector_rank);
+        let s = self.scratch.lock().unwrap();
+        let (cand, val, hp) = (s.cand.as_slice(), s.val.as_slice(), s.hp.as_slice());
+        if drafts.len() * topk > cand.len() || drafts.len() * rank > hp.len() {
+            bail!("{} drafts, but the scratch holds {} slots", drafts.len(), cand.len() / topk);
+        }
+        let cb = &self.codebooks;
+        let (pred, succ) = (cb.predecessor.as_slice(), cb.successor.as_slice());
+        let bytes = if cb.bf16 { 2 } else { 4 };
+        let vocab = pred.len() / (rank * bytes);
+        // codebook row `tok`, as float32
+        let row = |table: &[u8], tok: u32| -> Result<Vec<f32>> {
+            if tok as usize >= vocab {
+                bail!("token {tok} outside the selector's vocabulary of {vocab}");
+            }
+            let b = &table[tok as usize * rank * bytes..(tok as usize + 1) * rank * bytes];
+            Ok(if cb.bf16 {
+                b.chunks_exact(2).map(|x| half::bf16::from_bits(u16::from_le_bytes([x[0], x[1]])).to_f32()).collect::<Vec<f32>>()
+            } else {
+                b.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect::<Vec<f32>>()
+            })
+        };
+        let mut out = Vec::with_capacity(drafts.len());
+        let mut prev = anchor;
+        for (e, &d) in drafts.iter().enumerate() {
+            let p = row(pred, prev)?;
+            let h = &hp[e * rank..(e + 1) * rank];
+            let mut slot = Vec::with_capacity(topk);
+            for j in 0..topk {
+                let c = cand[e * topk + j];
+                if c == EMPTY {
+                    continue;
+                }
+                let sc = row(succ, c)?;
+                let mut lanes = [0f32; 32];
+                for (lane, part) in lanes.iter_mut().enumerate() {
+                    for r in (lane..rank).step_by(32) {
+                        *part += p[r] * h[r] * sc[r];
+                    }
+                }
+                let mut w = 16;
+                while w > 0 {
+                    let (lo, hi) = lanes.split_at_mut(w);
+                    lo.iter_mut().zip(&hi[..w]).for_each(|(a, b)| *a += *b);
+                    w /= 2;
+                }
+                let v = val[e * topk + j];
+                slot.push((c, v, v + lanes[0]));
+            }
+            out.push(slot);
+            prev = d;
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

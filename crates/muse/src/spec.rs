@@ -253,7 +253,7 @@ pub fn decode_each(
         let n = drafts.iter().zip(&y).take_while(|(d, y)| d == y).count();
         (n, y[n])
     };
-    steps(muse, drafter, cache, dc, first, max_new, k, &mut greedy, None, on_token)
+    steps(muse, drafter, cache, dc, first, max_new, k, &mut greedy, None, on_token, None)
 }
 
 /// decode_each with sampling: `first` is the token sampled after the prompt, `dist` turns a row of
@@ -277,11 +277,48 @@ pub fn decode_each_sampled(
 ) -> Result<(Vec<u32>, SpecStats)> {
     let v = muse.cfg.vocab_size;
     let mut judge = |drafts: &[u32], logits: &[f32]| accept_sampled(drafts, &mut |i| dist(&logits[i * v..(i + 1) * v]), rng);
-    steps(muse, drafter, cache, dc, first, max_new, k, &mut judge, Some(policy), on_token)
+    steps(muse, drafter, cache, dc, first, max_new, k, &mut judge, Some(policy), on_token, None)
+}
+
+/// One step of the speculative loop as the judge saw it, for an observer (measurement probes):
+/// the anchor at position `pos` (the cache's length before the step), the drafts, Muse's logits
+/// for the verify's rows ([drafts.len() + 1, vocab]; row i judged drafts[i]), and the verdict.
+/// The drafter's scratch still holds this step's proposal (Drafter::walk_scores).
+pub struct StepView<'a> {
+    pub pos: usize,
+    pub anchor: u32,
+    pub drafts: &'a [u32],
+    pub logits: &'a [f32],
+    pub accepted: usize,
+    pub next: u32,
+}
+
+/// decode_each_sampled, showing `observe` every step once the judge has spoken, before its tokens
+/// are emitted and the caches rewound; an error from `observe` ends decoding with that error. The
+/// observer sees and changes nothing the loop uses, so the tokens are decode_each_sampled's.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_each_sampled_observed(
+    muse: &Muse,
+    drafter: &Drafter,
+    cache: &mut Cache,
+    dc: &mut DraftCache,
+    first: u32,
+    max_new: usize,
+    k: usize,
+    dist: &dyn Fn(&[f32]) -> Dist,
+    rng: &mut dyn FnMut() -> f64,
+    policy: &mut SpecPolicy,
+    on_token: &mut dyn FnMut(u32) -> bool,
+    observe: &mut dyn FnMut(&StepView<'_>) -> Result<()>,
+) -> Result<(Vec<u32>, SpecStats)> {
+    let v = muse.cfg.vocab_size;
+    let mut judge = |drafts: &[u32], logits: &[f32]| accept_sampled(drafts, &mut |i| dist(&logits[i * v..(i + 1) * v]), rng);
+    steps(muse, drafter, cache, dc, first, max_new, k, &mut judge, Some(policy), on_token, Some(observe))
 }
 
 /// The speculative loop: draft, verify in one forward, let `judge` (drafts, logits of every row)
-/// say how many drafts to keep and which token follows them, emit, rewind both caches.
+/// say how many drafts to keep and which token follows them, show `observe` the step, emit,
+/// rewind both caches.
 #[allow(clippy::too_many_arguments)]
 fn steps(
     muse: &Muse,
@@ -294,6 +331,7 @@ fn steps(
     judge: &mut dyn FnMut(&[u32], &[f32]) -> (usize, u32),
     mut policy: Option<&mut SpecPolicy>,
     on_token: &mut dyn FnMut(u32) -> bool,
+    mut observe: Option<&mut dyn FnMut(&StepView<'_>) -> Result<()>>,
 ) -> Result<(Vec<u32>, SpecStats)> {
     if dc.len() != cache.len() {
         bail!("the drafter holds {} tokens, the cache {}", dc.len(), cache.len());
@@ -326,6 +364,10 @@ fn steps(
             } else {
                 p.spec_step(n, secs);
             }
+        }
+        // after the policy has timed the step, so an observer's time doesn't count
+        if let Some(f) = observe.as_deref_mut() {
+            f(&StepView { pos: l, anchor, drafts: &drafts[..], logits: &logits[..], accepted: n, next })?;
         }
         stats.accepted.push(n);
         stats.proposed.push(drafts.len());

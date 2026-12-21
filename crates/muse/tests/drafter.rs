@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use mtl::{Batch, Buffer};
 use muse::checkpoint::Checkpoint;
-use muse::spec::{decode, decode_each, decode_each_sampled, generate, Sampling, SpecPolicy};
+use muse::spec::{decode, decode_each, decode_each_sampled, decode_each_sampled_observed, generate, Sampling, SpecPolicy};
 use muse::{argmax, DraftCache, Drafter, KvType, Muse, Tap};
 
 fn fixture() -> PathBuf {
@@ -417,6 +417,90 @@ fn profiling_the_drafter_changes_no_bits() {
             let attention = p.iter().find(|x| x.0 == "attention").unwrap().2;
             assert_eq!(attention, 2 * d.cfg.num_layers, "chunk {chunk}: hidden + propose");
             assert!(muse_p.iter().any(|x| x.0 == "drafter context" && x.2 > 0), "chunk {chunk}: {muse_p:?}");
+        }
+    }
+}
+
+/// Whether `draft` is the first best walk score of a slot's (token, raw logit, walk score), up to
+/// a float-order near-tie between the CPU's sum and the GPU's
+fn walk_picks(slot: &[(u32, f32, f32)], draft: u32) -> bool {
+    let best = slot.iter().map(|c| c.2).fold(f32::NEG_INFINITY, f32::max);
+    slot.iter().find(|c| c.0 == draft).is_some_and(|c| c.2 >= best - 1e-4 * (1.0 + best.abs()))
+}
+
+#[test]
+fn walk_scores_rescore_the_walk_that_drafted() {
+    // Drafter::walk_scores re-scores the last propose's selector walk on the CPU (item 1b's probe):
+    // each slot's best score must be the draft the GPU walk picked
+    let r = reference();
+    let (m, d) = load(512);
+    for (anchor, n, _, _) in &r.anchors {
+        let dc = prefill(&m, &d, &r.context[..*n], 0);
+        for k in [1, 3, 7] {
+            let drafts = d.propose(&m, &dc, *anchor, *n, k).unwrap();
+            let walk = d.walk_scores(*anchor, &drafts).unwrap();
+            assert_eq!(walk.len(), k);
+            for (e, (slot, &dr)) in walk.iter().zip(&drafts).enumerate() {
+                assert!(!slot.is_empty() && slot.len() <= d.cfg.selector_top_k, "anchor at {n}, k {k}, slot {e}: {slot:?}");
+                assert!(slot.windows(2).all(|w| w[0].1 >= w[1].1), "the top-K's logits come largest first: {slot:?}");
+                assert!(walk_picks(slot, dr), "anchor at {n}, k {k}, slot {e}: draft {dr}, scores {slot:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_observer_sees_every_sampled_step_and_changes_no_token() {
+    // decode_each_sampled_observed is decode_each_sampled with a look at each step: same seed,
+    // same tokens and steps; the views line up with the steps, and the drafter's scratch still
+    // holds each step's walk when the observer runs
+    let r = reference();
+    let s = Sampling { temperature: 1.0, top_k: 64, top_p: 0.95 };
+    let dist = |row: &[f32]| s.dist(row);
+    for chunk in [512, 4] {
+        let (m, d) = load(chunk);
+        let v = m.cfg.vocab_size;
+        for seed in [1, 2, 3] {
+            let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+            let mut always = SpecPolicy { adaptive: false, ..SpecPolicy::default() };
+            let (unobserved, unobserved_stats) =
+                decode_each_sampled(&m, &d, &mut cache, &mut dc, first, 20, 7, &dist, &mut uniforms(seed), &mut always, &mut |_| true).unwrap();
+            let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+            let mut always = SpecPolicy { adaptive: false, ..SpecPolicy::default() };
+            // (pos, drafts, accepted)
+            let mut views: Vec<(usize, Vec<u32>, usize)> = vec![];
+            let (tokens, stats) = decode_each_sampled_observed(
+                &m,
+                &d,
+                &mut cache,
+                &mut dc,
+                first,
+                20,
+                7,
+                &dist,
+                &mut uniforms(seed),
+                &mut always,
+                &mut |_| true,
+                &mut |sv| {
+                    assert_eq!(sv.logits.len(), (sv.drafts.len() + 1) * v);
+                    let walk = d.walk_scores(sv.anchor, sv.drafts)?;
+                    for (slot, &dr) in walk.iter().zip(sv.drafts) {
+                        assert!(walk_picks(slot, dr), "draft {dr}, scores {slot:?}");
+                    }
+                    views.push((sv.pos, sv.drafts.to_vec(), sv.accepted));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(tokens, unobserved, "chunk {chunk}, seed {seed}");
+            assert_eq!(stats.accepted, unobserved_stats.accepted, "chunk {chunk}, seed {seed}");
+            assert_eq!(views.len(), stats.steps());
+            assert_eq!(views[0].0, r.prompt.len());
+            for (i, w) in views.windows(2).enumerate() {
+                assert_eq!(w[1].0, w[0].0 + w[0].2 + 1, "step {i}: the next anchor follows the kept drafts");
+            }
+            assert!(views.iter().zip(&stats.accepted).all(|(x, &n)| x.2 == n));
+            assert!(views.iter().zip(&stats.proposed).all(|(x, &k)| x.1.len() == k));
         }
     }
 }
