@@ -6,7 +6,7 @@
 //! between. Wall time of the decode only.
 //! T0=1: greedy instead (argmax one token per forward against decode_each), deterministic, so
 //! two builds or flags compare on the same tokens and steps. MUSE_FUSE_QKVG=0 turns off
-//! Muse::fuse_qkvg.
+//! Muse::fuse_qkvg, MUSE_FUSE_NORMS=0 Muse::fuse_norms, MUSE_SBMM_F16=0 Muse::sbmm_f16_params.
 //!
 //!     cargo run --release -p muse --example spec_sampling -- $MUSE_DIR $DFLASH_DIR TOKENS.u32 [ctx 2048] [new 256] [reps 3] [seed 1]
 
@@ -32,6 +32,8 @@ fn main() -> anyhow::Result<()> {
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
     m.prefill = Prefill::F16;
     m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
+    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
     let greedy = std::env::var("T0").is_ok_and(|v| v == "1");
     let d = muse::Drafter::load(&m, &ddir)?;
     let s = Sampling { temperature: 1.0, top_k: 64, top_p: 0.95 };
@@ -51,10 +53,12 @@ fn main() -> anyhow::Result<()> {
     let (logits, _) = m.prefill_tap(&mut cache, prompt, Some(&mut d.context(&mut dc, from)))?;
     let law = if greedy { "greedy (T 0)" } else { "T 1, top-k 64, top-p 0.95" };
     println!(
-        "{}: prefilled {ctx} tokens in {:.1} s; {new} new tokens, {law}, fuse_qkvg {}",
+        "{}: prefilled {ctx} tokens in {:.1} s; {new} new tokens, {law}, fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}",
         file.display(),
         t0.elapsed().as_secs_f64(),
-        m.fuse_qkvg
+        m.fuse_qkvg,
+        m.fuse_norms,
+        m.sbmm_f16_params
     );
     let first = if greedy { muse::argmax(&logits) } else { sample(&dist(&logits), rng()) };
     for r in 0..reps {

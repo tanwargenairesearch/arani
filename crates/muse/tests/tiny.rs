@@ -290,3 +290,34 @@ fn half_scales_and_offsets_give_the_same_bits() {
         }
     }
 }
+
+#[test]
+fn fused_norms_give_the_same_bits() {
+    // fuse_norms runs each residual add with the norm after it, and q/k norm + RoPE with the KV
+    // store, as one dispatch: every logit must be bit-identical to the separate kernels', for a
+    // decode row, a speculative verify's 8 rows and a 12-row prefill from a cached prefix, and so
+    // must the step after, which reads the K/V they stored; in both KV types, and with chunks of 4
+    // (rings of 12 slots, which a 24-token prompt wraps)
+    let (prompt, _, _) = reference();
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for chunk in [512, 4] {
+        let (mut fused, mut plain) = (model(), model());
+        (fused.chunk, plain.chunk) = (chunk, chunk);
+        (fused.fuse_norms, plain.fuse_norms) = (true, false);
+        for kv in [KvType::F32, KvType::BF16] {
+            for rows in [1, 8, 12] {
+                let (head, tail) = prompt.split_at(prompt.len() - rows);
+                let run = |m: &Muse| {
+                    let mut cache = m.new_cache(64, kv);
+                    m.forward(head, &mut cache, false).unwrap();
+                    let logits = m.forward(tail, &mut cache, true).unwrap();
+                    let next = argmax(&logits[logits.len() - m.cfg.vocab_size..]);
+                    (logits, m.forward(&[next], &mut cache, false).unwrap())
+                };
+                let ((a, a_next), (b, b_next)) = (run(&fused), run(&plain));
+                assert!(same(&a, &b), "chunk {chunk}, {kv:?}: {rows} rows differ");
+                assert!(same(&a_next, &b_next), "chunk {chunk}, {kv:?}: the step after {rows} rows differs");
+            }
+        }
+    }
+}

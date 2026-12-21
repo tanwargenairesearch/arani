@@ -20,6 +20,9 @@ const NORM_THREADS: usize = 256;
 const QMV_ROWS: usize = 4; // R: rows per SIMD group
 const QMV_SIMD_GROUPS: usize = 4; // NSG
 const QMV_TOKENS: usize = 8; // TB: tokens per weight read, when a forward has more than one
+/// NU: elements per step of rms_norm_add_norm's elementwise passes (fuse_norms); a thread holds 26
+/// of Muse's 6656 per row, so 8 takes 3 steps of 8 and 2 of 1, against rms_norm's 26
+const NORM_UNROLL: usize = 8;
 /// qmm's tiles: SGM x SGN SIMD groups of FM x FN 8x8 fragments: 32 tokens x 64 rows
 pub const QMM: [(&str, usize); 4] = [("SGM", 2), ("SGN", 2), ("FM", 2), ("FN", 4)];
 /// forwards of at least this many tokens use qmm
@@ -56,6 +59,7 @@ pub fn kernel_defines(head_dim: usize) -> Vec<(&'static str, String)> {
         ("TB", "1".into()),
         ("MODE", "0".into()),
         ("RESID", "0".into()),
+        ("NU", NORM_UNROLL.to_string()),
         ("KVT", "float".into()),
         ("EMBED_NORM", "1".into()),
         ("QKW", "0".into()),
@@ -175,6 +179,8 @@ struct Kernels {
     norm_centered: Pipeline,
     norm_centered_add: Pipeline,
     norm_scaled: Pipeline,
+    /// norm_centered_add then norm_centered, as one kernel (fuse_norms)
+    norm_add_norm: Pipeline,
     qmv: Pipeline,
     qmv_batch: Pipeline,
     qmm: Pipeline,
@@ -184,6 +190,8 @@ struct Kernels {
     from16: Pipeline,
     qk: Pipeline,
     kv_store: [Pipeline; 2], // by KvType
+    /// qk on q and on k, then kv_store, as one kernel (fuse_norms); by KvType
+    qk_store: [Pipeline; 2],
     gate_mul: Pipeline,
     swiglu: Pipeline,
     softcap: Pipeline,
@@ -206,6 +214,7 @@ impl Kernels {
             norm_centered: p("rms_norm", &[("MODE", "1".into())])?,
             norm_centered_add: p("rms_norm", &[("MODE", "1".into()), ("RESID", "1".into())])?,
             norm_scaled: p("rms_norm", &[("MODE", "2".into())])?,
+            norm_add_norm: p("rms_norm_add_norm", &[])?,
             qmv: p("qmv", &[])?,
             qmv_batch: p("qmv", &[("TB", QMV_TOKENS.to_string())])?,
             qmm: p("qmm", &[])?,
@@ -215,6 +224,10 @@ impl Kernels {
             from16: p("from16", &[])?,
             qk: p("qk_norm_rope", &[])?,
             kv_store: [p("kv_store", &[("KVT", KvType::F32.msl().into())])?, p("kv_store", &[("KVT", KvType::BF16.msl().into())])?],
+            qk_store: [
+                p("qk_norm_rope_store", &[("KVT", KvType::F32.msl().into())])?,
+                p("qk_norm_rope_store", &[("KVT", KvType::BF16.msl().into())])?,
+            ],
             gate_mul: p("gate_mul", &[])?,
             swiglu: p("swiglu", &[])?,
             softcap: p("softcap", &[])?,
@@ -361,6 +374,10 @@ pub struct Muse {
     /// computed from them at load: half the bytes, read once per group. Default true; the same
     /// values, bit for bit.
     pub sbmm_f16_params: bool,
+    /// run each post-norm's residual add with the norm after it (the pre-FF norm; the next layer's
+    /// input norm) as one kernel, and the q and k norms + RoPE with the KV store as one: 207 fewer
+    /// small dispatches per forward (of 992 for a decode row). Default true; the same values.
+    pub fuse_norms: bool,
     /// the 16-bit prefill matmuls' input and output, grown as needed
     scratch16: std::sync::Mutex<(Buffer<u16>, Buffer<u16>)>,
     /// GPU seconds of all forwards so far (f64 bits), to tell GPU time from CPU overhead
@@ -458,6 +475,7 @@ impl Muse {
             prefill: Prefill::F32,
             fuse_qkvg: true,
             sbmm_f16_params: true,
+            fuse_norms: true,
             scratch16: std::sync::Mutex::new((gpu.zeros(0), gpu.zeros(0))),
             gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             profile: None,
@@ -691,6 +709,18 @@ impl Muse {
         b.groups(p, &[x, w, out, Arg::u32(n as u32), Arg::f32(eps)], [t, 1, 1], [NORM_THREADS, 1, 1]);
     }
 
+    /// x += norm(a) * (1 + w1), then h = norm(x) * (1 + w2), in one dispatch (fuse_norms): what
+    /// norm_centered_add then norm_centered compute, bit for bit.
+    fn add_norm(&self, b: &mut Batch, a: Arg, w1: Arg, eps1: f32, x: Arg, w2: Arg, eps2: f32, h: Arg, t: usize) {
+        let n = self.cfg.hidden_size as u32;
+        b.groups(
+            &self.kn.norm_add_norm,
+            &[a, w1, x, w2, h, Arg::u32(n), Arg::f32(eps1), Arg::f32(eps2)],
+            [t, 1, 1],
+            [NORM_THREADS, 1, 1],
+        );
+    }
+
     /// Runs `ids` at positions cache.len() .., appends their K/V to the cache, and returns float32
     /// logits: for every token if `all`, else for the last one only. Runs in chunks of CHUNK.
     pub fn forward(&self, ids: &[u32], cache: &mut Cache, all: bool) -> Result<Vec<f32>> {
@@ -739,28 +769,44 @@ impl Muse {
             [NORM_THREADS, 1, 1],
         );
         self.cut(&mut b, "embed")?;
+        let fuse = self.fuse_norms;
         for (i, l) in self.layers.iter().enumerate() {
-            self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.input_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
-            self.cut(&mut b, "norms")?;
+            if !fuse || i == 0 {
+                // (fused, the previous layer's last kernel wrote h)
+                self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.input_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
+                self.cut(&mut b, "norms")?;
+            }
             self.qmv_many(&mut b, &[(&l.q, s.q.arg()), (&l.k, s.k.arg()), (&l.v, s.v.arg()), (&l.gate, s.g.arg())], s.h.arg(), t);
             self.cut(&mut b, "matmul q k v gate")?;
-            for (buf, heads, mult) in [(&s.q, c.num_heads, c.qk_scale), (&s.k, c.num_kv_heads, 1.0)] {
+            if fuse {
                 b.groups(
-                    &kn.qk,
-                    &[buf.arg(), Arg::u32(heads as u32), Arg::f32(c.rms_norm_eps), Arg::f32(mult), Arg::f32(l.theta), Arg::i32(pos0)],
-                    [t * heads, 1, 1],
+                    &kn.qk_store[kvi],
+                    &[s.q.arg(), s.k.arg(), s.v.arg(), cache.k[i].arg(), cache.v[i].arg(), Arg::u32(c.num_heads as u32),
+                      Arg::u32(c.num_kv_heads as u32), Arg::u32(t as u32), Arg::f32(c.rms_norm_eps), Arg::f32(c.qk_scale),
+                      Arg::f32(1.0), Arg::f32(l.theta), Arg::i32(pos0), Arg::u32(cache.ring[i] as u32)],
+                    [t * (c.num_heads + c.num_kv_heads), 1, 1],
                     [32, 1, 1],
                 );
+                self.cut(&mut b, "q/k norm + rope + kv store")?;
+            } else {
+                for (buf, heads, mult) in [(&s.q, c.num_heads, c.qk_scale), (&s.k, c.num_kv_heads, 1.0)] {
+                    b.groups(
+                        &kn.qk,
+                        &[buf.arg(), Arg::u32(heads as u32), Arg::f32(c.rms_norm_eps), Arg::f32(mult), Arg::f32(l.theta), Arg::i32(pos0)],
+                        [t * heads, 1, 1],
+                        [32, 1, 1],
+                    );
+                }
+                self.cut(&mut b, "q/k norm + rope")?;
+                b.threads(
+                    &kn.kv_store[kvi],
+                    &[s.k.arg(), s.v.arg(), cache.k[i].arg(), cache.v[i].arg(), Arg::u32((t * kv) as u32), Arg::u32(kv as u32),
+                      Arg::i32(pos0), Arg::u32(cache.ring[i] as u32)],
+                    [t * kv, 1, 1],
+                    [256, 1, 1],
+                );
+                self.cut(&mut b, "kv store")?;
             }
-            self.cut(&mut b, "q/k norm + rope")?;
-            b.threads(
-                &kn.kv_store[kvi],
-                &[s.k.arg(), s.v.arg(), cache.k[i].arg(), cache.v[i].arg(), Arg::u32((t * kv) as u32), Arg::u32(kv as u32),
-                  Arg::i32(pos0), Arg::u32(cache.ring[i] as u32)],
-                [t * kv, 1, 1],
-                [256, 1, 1],
-            );
-            self.cut(&mut b, "kv store")?;
             self.attn.encode(
                 &mut b, cache.kv, s.q.arg(), cache.k[i].arg(), cache.v[i].arg(), s.o.arg(), &partials, t,
                 pos0 as usize, l.window, cache.ring[i], None,
@@ -770,8 +816,15 @@ impl Muse {
             self.cut(&mut b, "elementwise")?;
             self.qmv(&mut b, &l.o, s.o.arg(), s.a.arg(), t);
             self.cut(&mut b, "matmul o")?;
-            self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_attn_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
-            self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.pre_ff_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
+            if fuse {
+                self.add_norm(
+                    &mut b, s.a.arg(), l.post_attn_norm.arg(), c.post_norm_eps, s.x.arg(), l.pre_ff_norm.arg(), c.rms_norm_eps,
+                    s.h.arg(), t,
+                );
+            } else {
+                self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_attn_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
+                self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.pre_ff_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
+            }
             self.cut(&mut b, "norms")?;
             self.qmv_many(&mut b, &[(&l.mlp_gate, s.m1.arg()), (&l.up, s.m2.arg())], s.h.arg(), t);
             self.cut(&mut b, "matmul mlp gate up")?;
@@ -779,7 +832,15 @@ impl Muse {
             self.cut(&mut b, "elementwise")?;
             self.qmv(&mut b, &l.down, s.m1.arg(), s.a.arg(), t);
             self.cut(&mut b, "matmul mlp down")?;
-            self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_ff_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
+            // fused, with the next layer's input norm (the last layer's output goes to norm_scaled,
+            // on the rows that need logits only)
+            match self.layers.get(i + 1).filter(|_| fuse) {
+                Some(next) => self.add_norm(
+                    &mut b, s.a.arg(), l.post_ff_norm.arg(), c.post_norm_eps, s.x.arg(), next.input_norm.arg(), c.rms_norm_eps,
+                    s.h.arg(), t,
+                ),
+                None => self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_ff_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t),
+            }
             self.cut(&mut b, "norms")?;
             if let Some(tp) = tap.as_ref().filter(|_| read) {
                 if let Some(j) = tp.layers().iter().position(|&x| x == i) {

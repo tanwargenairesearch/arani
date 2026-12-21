@@ -3,9 +3,15 @@
 // along K, w = (q + offset) * scale.
 //
 // Defines: D (head_dim, a multiple of 64), R, NSG and TB (qmv), SGM, SGN, FM and FN (qmm), MODE and
-// RESID (rms_norm), KVT (the KV cache's element type: float or bfloat), EMBED_NORM (embed),
-// QKW (qk_norm_rope: a weight per element, the DFlash drafter's q/k norms), T16 (to16, from16: half
-// or bfloat).
+// RESID (rms_norm), NU (rms_norm_add_norm: elements per step of its elementwise passes), KVT (the
+// KV cache's element type: float or bfloat), EMBED_NORM (embed), QKW (qk_norm_rope: a weight per
+// element, the DFlash drafter's q/k norms), T16 (to16, from16: half or bfloat).
+//
+// The fused kernels (rms_norm_add_norm, qk_norm_rope_store; Muse::fuse_norms) must give the bits of
+// the kernels they replace. Fast math may reassociate a product of three or more factors, ordering
+// them by where each value is loaded or computed. So they share those kernels' reductions and
+// per-row code (norm_inv, qk_row), and where they compute an element themselves they load it as
+// the kernel it replaces does: after the row's 1 / rms, the activation before the weight.
 
 #define GROUP 256  // one group = 32 uint32 words = one word per lane of a SIMD group
 
@@ -45,6 +51,16 @@ kernel void embed(device const uchar* codes [[buffer(0)]], device const half* sc
     for (uint k = tid; k < K; k += nt) o[k] *= inv;
 }
 
+// rms_norm's 1 / rms of the row xr: each thread sums the squares of elements tid, tid + nt, ... in
+// that order, then tg_sum. rms_norm_add_norm runs it too, so its sums are rms_norm's bits. n and eps
+// by reference, so they load where rms_norm loaded them.
+inline float norm_inv(device const float* xr, constant uint& n, constant float& eps, threadgroup float* scratch,
+                      uint tid, uint nt, uint sg, uint lane) {
+    float ss = 0.0f;
+    for (uint k = tid; k < n; k += nt) ss += xr[k] * xr[k];
+    return rsqrt(tg_sum(ss, scratch, sg, lane, nt / 32) / float(n) + eps);
+}
+
 // out = norm(x) [* weight], or with RESID: out += norm(x) [* weight] (out holds the residual stream).
 // MODE 0: no weight; 1: (1 + w), Muse's centered norms; 2: w.
 kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
@@ -55,14 +71,66 @@ kernel void rms_norm(device const float* x [[buffer(0)]], device const float* w 
     threadgroup float scratch[32];
     device const float* xr = x + ulong(t) * n;
     device float* o = out + ulong(t) * n;
-    float ss = 0.0f;
-    for (uint k = tid; k < n; k += nt) ss += xr[k] * xr[k];
-    float inv = rsqrt(tg_sum(ss, scratch, sg, lane, nt / 32) / float(n) + eps);
+    float inv = norm_inv(xr, n, eps, scratch, tid, nt, sg, lane);
     for (uint k = tid; k < n; k += nt) {
         float y = xr[k] * inv;
         if (MODE == 1) y *= 1.0f + w[k];
         if (MODE == 2) y *= w[k];
         o[k] = RESID ? o[k] + y : y;
+    }
+}
+
+// x += norm(a) * (1 + w1), then h = norm(x) * (1 + w2): rms_norm with MODE 1 and RESID, then with
+// MODE 1, as one dispatch (Muse::fuse_norms: a post-norm's residual add and the norm after it). One
+// threadgroup per row, as many threads as rms_norm's (the sums depend on it); the same bits as the
+// two dispatches. A thread takes the same elements in both halves, so it reads back only the x it
+// wrote. The elementwise passes take NU elements a step, loading them all before computing any, so
+// a step waits on memory once where rms_norm waits per element; the sums are norm_inv's, unchanged.
+kernel void rms_norm_add_norm(device const float* a [[buffer(0)]], device const float* w1 [[buffer(1)]],
+                              device float* x [[buffer(2)]], device const float* w2 [[buffer(3)]],
+                              device float* h [[buffer(4)]], constant uint& n [[buffer(5)]],
+                              constant float& eps1 [[buffer(6)]], constant float& eps2 [[buffer(7)]],
+                              uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                              uint nt [[threads_per_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[32];
+    device const float* ar = a + ulong(t) * n;
+    device float* xr = x + ulong(t) * n;
+    device float* hr = h + ulong(t) * n;
+    float inv = norm_inv(ar, n, eps1, scratch, tid, nt, sg, lane);
+    uint k = tid;
+    for (; k + (NU - 1) * nt < n; k += NU * nt) {
+        float av[NU], wv[NU], xv[NU];
+        for (int u = 0; u < NU; u++) av[u] = ar[k + u * nt];
+        for (int u = 0; u < NU; u++) wv[u] = w1[k + u * nt];
+        for (int u = 0; u < NU; u++) xv[u] = xr[k + u * nt];
+        for (int u = 0; u < NU; u++) {
+            float y = av[u] * inv;
+            y *= 1.0f + wv[u];
+            xr[k + u * nt] = xv[u] + y;
+        }
+    }
+    for (; k < n; k += nt) {
+        float y = ar[k] * inv;
+        y *= 1.0f + w1[k];
+        xr[k] = xr[k] + y;
+    }
+    inv = norm_inv(xr, n, eps2, scratch, tid, nt, sg, lane);
+    k = tid;
+    for (; k + (NU - 1) * nt < n; k += NU * nt) {
+        float xv[NU], wv[NU];
+        for (int u = 0; u < NU; u++) xv[u] = xr[k + u * nt];
+        for (int u = 0; u < NU; u++) wv[u] = w2[k + u * nt];
+        for (int u = 0; u < NU; u++) {
+            float y = xv[u] * inv;
+            y *= 1.0f + wv[u];
+            hr[k + u * nt] = y;
+        }
+    }
+    for (; k < n; k += nt) {
+        float y = xr[k] * inv;
+        y *= 1.0f + w2[k];
+        hr[k] = y;
     }
 }
 
@@ -165,28 +233,20 @@ kernel void qmm(device const uint* codes [[buffer(0)]], device const half* scale
     }
 }
 
-// x [T, NH, D] in place: each head RMS-normalized (with QKW, times a weight per element) and
-// multiplied by `mult`, then rotate-half RoPE at position pos0 + t when theta > 0. One SIMD group per
-// (t, head); lane l holds elements l + 32j, so RoPE's partners (i, i + D/2) sit in the same lane.
-kernel void qk_norm_rope(device float* x [[buffer(0)]], constant uint& NH [[buffer(1)]], constant float& eps [[buffer(2)]],
-                         constant float& mult [[buffer(3)]], constant float& theta [[buffer(4)]],
-                         constant int& pos0 [[buffer(5)]],
-#if QKW
-                         device const float* w [[buffer(6)]],
-#endif
-                         uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+// One (token, head) row of D at p, in place: qk_norm_rope's work (below) for the head of token
+// `tok`. qk_norm_rope_store runs it too, so its heads are qk_norm_rope's bits; the scalars come by
+// reference so they load where qk_norm_rope loaded them. Leaves the row in v as well. QW: times w.
+template <int QW>
+inline void qk_row(device float* p, thread float* v, device const float* w, constant float& eps, constant float& mult,
+                   constant float& theta, constant int& pos0, uint tok, uint lane) {
     constexpr int PER = D / 32;
-    device float* p = x + ulong(gid) * D;
-    float v[PER];
     float ss = 0.0f;
     for (int j = 0; j < PER; j++) { v[j] = p[lane + 32 * j]; ss += v[j] * v[j]; }
     float inv = rsqrt(simd_sum(ss) / float(D) + eps) * mult;
     for (int j = 0; j < PER; j++) v[j] *= inv;
-#if QKW
-    for (int j = 0; j < PER; j++) v[j] *= w[lane + 32 * j];
-#endif
+    if (QW) for (int j = 0; j < PER; j++) v[j] *= w[lane + 32 * j];
     if (theta > 0.0f) {
-        float pos = float(pos0 + int(gid / NH));
+        float pos = float(pos0 + int(tok));
         for (int j = 0; j < PER / 2; j++) {
             float i = float(lane + 32 * j);
             float ang = pos * (1.0f / precise::pow(theta, 2.0f * i / float(D)));
@@ -199,6 +259,24 @@ kernel void qk_norm_rope(device float* x [[buffer(0)]], constant uint& NH [[buff
     for (int j = 0; j < PER; j++) p[lane + 32 * j] = v[j];
 }
 
+// x [T, NH, D] in place: each head RMS-normalized (with QKW, times a weight per element) and
+// multiplied by `mult`, then rotate-half RoPE at position pos0 + t when theta > 0. One SIMD group per
+// (t, head); lane l holds elements l + 32j, so RoPE's partners (i, i + D/2) sit in the same lane.
+kernel void qk_norm_rope(device float* x [[buffer(0)]], constant uint& NH [[buffer(1)]], constant float& eps [[buffer(2)]],
+                         constant float& mult [[buffer(3)]], constant float& theta [[buffer(4)]],
+                         constant int& pos0 [[buffer(5)]],
+#if QKW
+                         device const float* w [[buffer(6)]],
+#endif
+                         uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    float v[D / 32];
+#if QKW
+    qk_row<1>(x + ulong(gid) * D, v, w, eps, mult, theta, pos0, gid / NH, lane);
+#else
+    qk_row<0>(x + ulong(gid) * D, v, x, eps, mult, theta, pos0, gid / NH, lane);
+#endif
+}
+
 // The step's k, v [T, row] into a cache of `ring` slots: position p lives in slot p % ring. Global
 // layers have a slot per position (ring = max_len); sliding-window layers keep window + chunk slots.
 kernel void kv_store(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
@@ -209,6 +287,36 @@ kernel void kv_store(device const float* k [[buffer(0)]], device const float* v 
         ulong slot = ulong(uint(pos0) + i / row) % ring;
         kc[slot * row + i % row] = KVT(k[i]);
         vc[slot * row + i % row] = KVT(v[i]);
+    }
+}
+
+// qk_norm_rope on q's NQ heads (times qmult) and on k's NK heads (times kmult) of T tokens, then
+// kv_store of those k rows and v's: three dispatches as one (Muse::fuse_norms), with their bits.
+// One SIMD group per (token, head), q's heads first. A k head's group also stores its row of k and
+// of v in the cache, slot (pos0 + token) % ring; v's loads go out before the norm.
+kernel void qk_norm_rope_store(device float* q [[buffer(0)]], device float* k [[buffer(1)]],
+                               device const float* v [[buffer(2)]], device KVT* kc [[buffer(3)]],
+                               device KVT* vc [[buffer(4)]], constant uint& NQ [[buffer(5)]],
+                               constant uint& NK [[buffer(6)]], constant uint& T [[buffer(7)]],
+                               constant float& eps [[buffer(8)]], constant float& qmult [[buffer(9)]],
+                               constant float& kmult [[buffer(10)]], constant float& theta [[buffer(11)]],
+                               constant int& pos0 [[buffer(12)]], constant uint& ring [[buffer(13)]],
+                               uint gid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    constexpr int PER = D / 32;
+    float r[PER];
+    if (gid < T * NQ) {
+        qk_row<0>(q + ulong(gid) * D, r, q, eps, qmult, theta, pos0, gid / NQ, lane);
+        return;
+    }
+    uint g = gid - T * NQ;  // k head g % NK of token g / NK
+    device const float* vr = v + ulong(g) * D;
+    float vv[PER];
+    for (int j = 0; j < PER; j++) vv[j] = vr[lane + 32 * j];
+    qk_row<0>(k + ulong(g) * D, r, k, eps, kmult, theta, pos0, g / NK, lane);
+    ulong base = (ulong(uint(pos0) + g / NK) % ring) * (ulong(NK) * D) + ulong(g % NK) * D;
+    for (int j = 0; j < PER; j++) {
+        kc[base + lane + 32 * j] = KVT(r[j]);
+        vc[base + lane + 32 * j] = KVT(vv[j]);
     }
 }
 

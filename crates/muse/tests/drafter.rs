@@ -106,6 +106,32 @@ fn muse_hands_over_the_layer_outputs_python_captures() {
     }
 }
 
+#[test]
+fn fused_norms_hand_over_the_same_hidden_states() {
+    // with fuse_norms a layer's output (what the tap copies) and the next layer's input norm come
+    // from one kernel: the tapped rows, the drafter's block and its drafts must be the same bits
+    let r = reference();
+    let (anchor, n, _, _) = &r.anchors[0];
+    for chunk in [512, 4] {
+        let run = |fuse: bool| {
+            let (mut m, d) = load(chunk);
+            m.fuse_norms = fuse;
+            let stride = 2 * m.cfg.hidden_size;
+            let gpu = mtl::Gpu::new().unwrap();
+            let mut tap = KeepAll { layers: d.cfg.target_layers.clone(), buf: gpu.zeros(chunk * stride), stride, rows: vec![] };
+            let mut cache = m.new_cache(64, KvType::F32);
+            m.forward_tap(&r.context, &mut cache, false, Some(&mut tap)).unwrap();
+            let dc = prefill(&m, &d, &r.context[..*n], 0);
+            (tap.rows, d.hidden(&m, &dc, *anchor, *n).unwrap(), d.propose(&m, &dc, *anchor, *n, 7).unwrap())
+        };
+        let ((rows, hidden, drafts), (rows_plain, hidden_plain, drafts_plain)) = (run(true), run(false));
+        let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(!rows.is_empty() && same(&rows, &rows_plain), "chunk {chunk}: the tapped rows differ");
+        assert!(same(&hidden, &hidden_plain), "chunk {chunk}: the block's hidden states differ");
+        assert_eq!(drafts, drafts_plain, "chunk {chunk}");
+    }
+}
+
 /// Muse's prefill of `context[..n]` with the drafter reading from `from` on.
 fn prefill(m: &Muse, d: &Drafter, ids: &[u32], from: usize) -> DraftCache {
     let mut dc = d.new_cache();
