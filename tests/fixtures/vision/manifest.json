@@ -1,0 +1,3503 @@
+{
+ "images": {
+  "a_square": {
+   "what": "126x126 square: Lanczos downscale to 112x112, a smart_resize tie, pos-emb interpolation at 8x8, a 4x4 merged grid; committed",
+   "png": "a_square.png",
+   "safetensors": "a_square.safetensors",
+   "png_sha256": "142cd809533664c388ec955325e5c2adceb57c90e2060cb0b727e51813517187",
+   "safetensors_sha256": "f646d85b60e55643ab97e91c40fee814cbc0c0bd3d4b15fc85c0efc847b88e67",
+   "safetensors_bytes": 7457272,
+   "source_size_wh": [
+    126,
+    126
+   ],
+   "resized_size_hw": [
+    112,
+    112
+   ],
+   "grid_thw": [
+    1,
+    8,
+    8
+   ],
+   "n_patches": 64,
+   "n_image_tokens": 16,
+   "prompt_tokens": 18,
+   "window_cu_seqlens": [
+    0,
+    64
+   ],
+   "full_cu_seqlens": [
+    0,
+    64
+   ],
+   "tensors": {
+    "patch_embed.pre_pos": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -9828.67341391719,
+     "sum_sq": 157698.32504087948,
+     "max_abs": 27.32787322998047,
+     "doc": "patch_embedding Linear output, before the position embedding (raster order)"
+    },
+    "patch_embed.post_pos": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -8461.17013830418,
+     "sum_sq": 157497.39901790742,
+     "max_abs": 27.324146270751953,
+     "doc": "after adding the interpolated position embedding (raster order)"
+    },
+    "ln_pre.out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1861.0472282372502,
+     "sum_sq": 1059795.9214334874,
+     "max_abs": 88.3221664428711,
+     "doc": "after ln_pre (raster order); layer 0's input is ln_pre.out[window.index]"
+    },
+    "rope.position_ids": {
+     "shape": [
+      64,
+      2
+     ],
+     "dtype": "int64",
+     "sum": 576.0,
+     "sum_sq": 3264.0,
+     "max_abs": 8.0,
+     "doc": "(w+1, h+1) per token, in window order"
+    },
+    "rope.cos": {
+     "shape": [
+      64,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 4801.733423680067,
+     "sum_sq": 5209.607682997005,
+     "max_abs": 1.0,
+     "doc": "cos used by every layer [n, 96], window order, float32 (this run's hidden dtype)"
+    },
+    "rope.sin": {
+     "shape": [
+      64,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 1045.762970119249,
+     "sum_sq": 934.39238292053,
+     "max_abs": 0.9999465346336365,
+     "doc": "sin, same"
+    },
+    "layer00.norm1_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1528.818010061014,
+     "sum_sq": 12215.965775978853,
+     "max_abs": 11.883794784545898,
+     "doc": "layer 0 internals, window order: norm1 output"
+    },
+    "layer00.q_proj_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 290.8097575828772,
+     "sum_sq": 108541.46683945738,
+     "max_abs": 7.414045333862305,
+     "doc": "q_proj output before RoPE (rows in stored half-split order)"
+    },
+    "layer00.k_proj_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -49.82934917276498,
+     "sum_sq": 305634.17340120487,
+     "max_abs": 11.648738861083984,
+     "doc": "k_proj output before RoPE"
+    },
+    "layer00.v_proj_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -461.3286461346697,
+     "sum_sq": 27953.603204060928,
+     "max_abs": 6.876089572906494,
+     "doc": "v_proj output"
+    },
+    "layer00.attn_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 13528.324420117675,
+     "sum_sq": 239772.806191726,
+     "max_abs": 26.793180465698242,
+     "doc": "attention output after proj, before the residual add"
+    },
+    "layer00.norm2_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 167.48163530478163,
+     "sum_sq": 17492.959419202576,
+     "max_abs": 16.80195426940918,
+     "doc": "norm2 output (of input + attn_out)"
+    },
+    "layer00.mlp_out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1777.9776392340686,
+     "sum_sq": 754392.8253379625,
+     "max_abs": 64.18295288085938,
+     "doc": "fc2(gelu(fc1(.))) output, before the residual add"
+    },
+    "layer00.out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 17167.349292184226,
+     "sum_sq": 1736869.4063670475,
+     "max_abs": 100.27915954589844,
+     "doc": "output of layer 0 (window attention), window order"
+    },
+    "layer03.out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 21136.703367230482,
+     "sum_sq": 7156361.822334728,
+     "max_abs": 299.47943115234375,
+     "doc": "output of layer 3 (first full-attention layer), window order"
+    },
+    "layer49.out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 5506202.135713194,
+     "sum_sq": 1208794665342.359,
+     "max_abs": 178268.125,
+     "doc": "output of layer 49 (last, full attention), window order"
+    },
+    "ln_post.out": {
+     "shape": [
+      64,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 114.25641034810542,
+     "sum_sq": 424.8118877450112,
+     "max_abs": 3.7210893630981445,
+     "doc": "after un-permuting (raster order) and ln_post"
+    },
+    "adapter.out": {
+     "shape": [
+      16,
+      4096
+     ],
+     "dtype": "float32",
+     "sum": 3394.6307263966355,
+     "sum_sq": 1419.0723361518217,
+     "max_abs": 1.598910927772522,
+     "doc": "gelu(fc2(gelu(fc1(.)))) [n_tokens, 4096]"
+    },
+    "projection.out": {
+     "shape": [
+      16,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": -1236.968543649542,
+     "sum_sq": 219876.47627771072,
+     "max_abs": 50.96751403808594,
+     "doc": "vision_projection [n_tokens, 6656]"
+    },
+    "perception_emb_norm.out": {
+     "shape": [
+      16,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": -665.4423759872739,
+     "sum_sq": 106491.68648930333,
+     "max_abs": 25.838346481323242,
+     "doc": "FINAL: scale-free RMSNorm; the rows that replace the image tokens' embeddings"
+    },
+    "merge.out": {
+     "shape": [
+      16,
+      6144
+     ],
+     "dtype": "float32",
+     "sum": 114.25641034810542,
+     "sum_sq": 424.8118877450112,
+     "max_abs": 3.7210893630981445,
+     "doc": "after the 2x2 feature-major merge [n_tokens, 6144] (vision_tower last_hidden_state)"
+    },
+    "pos_interp.indices": {
+     "shape": [
+      64,
+      4
+     ],
+     "dtype": "int64",
+     "sum": 130944.0,
+     "sum_sq": 89085056.0,
+     "max_abs": 990.0,
+     "doc": "the 4 bilinear taps per patch into the 32x32 table (row*32 + col), clamped"
+    },
+    "pos_interp.weights": {
+     "shape": [
+      64,
+      4
+     ],
+     "dtype": "float32",
+     "sum": 64.0,
+     "sum_sq": 16.0,
+     "max_abs": 0.25,
+     "doc": "their weights (out-of-range taps weigh 0)"
+    },
+    "window.index": {
+     "shape": [
+      64
+     ],
+     "dtype": "int64",
+     "sum": 2016.0,
+     "sum_sq": 85344.0,
+     "max_abs": 63.0,
+     "doc": "window_index: raster index of each token in window order"
+    },
+    "window.cu_seqlens": {
+     "shape": [
+      2
+     ],
+     "dtype": "int64",
+     "sum": 64.0,
+     "sum_sq": 4096.0,
+     "max_abs": 64.0,
+     "doc": "segment boundaries of the window-attention layers"
+    },
+    "full.cu_seqlens": {
+     "shape": [
+      2
+     ],
+     "dtype": "int64",
+     "sum": 64.0,
+     "sum_sq": 4096.0,
+     "max_abs": 64.0,
+     "doc": "segment boundaries of the full-attention layers (3, 7, ..., 47, 49)"
+    },
+    "merge.shuffle_index": {
+     "shape": [
+      64
+     ],
+     "dtype": "int64",
+     "sum": 2016.0,
+     "sum_sq": 85344.0,
+     "max_abs": 63.0,
+     "doc": "the pixel-shuffle gather: 2x2 blocks row-major, (0,0),(0,1),(1,0),(1,1) within"
+    },
+    "pixel_values": {
+     "shape": [
+      64,
+      1176
+     ],
+     "dtype": "float32",
+     "sum": 31727.937342303805,
+     "sum_sq": 43718.86471417698,
+     "max_abs": 1.0,
+     "doc": "processor output [n_patches, 1176], raster patch order, feature t*588 + c*196 + y*14 + x"
+    },
+    "image_grid_thw": {
+     "shape": [
+      1,
+      3
+     ],
+     "dtype": "int64",
+     "sum": 17.0,
+     "sum_sq": 129.0,
+     "max_abs": 8.0,
+     "doc": "(t, h, w) in 14-px patches"
+    },
+    "resized_rgb_u8": {
+     "shape": [
+      112,
+      112,
+      3
+     ],
+     "dtype": "uint8",
+     "sum": 6820736.0,
+     "sum_sq": 1482884868.0,
+     "max_abs": 255.0,
+     "doc": "the processor's resized image [H', W', 3] uint8 (torchvision Lanczos, antialias)"
+    },
+    "rope.cos_bf16": {
+     "shape": [
+      64,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 4802.576171875,
+     "sum_sq": 5210.8463307619095,
+     "max_abs": 1.0,
+     "doc": "rope.cos rounded to bfloat16 (what transformers uses when it runs in bfloat16)"
+    },
+    "rope.sin_bf16": {
+     "shape": [
+      64,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 1045.1748046875,
+     "sum_sq": 933.6886599143036,
+     "max_abs": 1.0,
+     "doc": "rope.sin rounded to bfloat16"
+    }
+   },
+   "spec_checks": {
+    "pixels": {
+     "patch_order_and_fused_formula_bitexact": true,
+     "fused_formula": "(u8 - 127.5) / 127.5 in float32",
+     "mismatches_vs_(u8/255-0.5)/0.5": 11010,
+     "mismatches_vs_(u8*(1/255)-0.5)/0.5": 68380,
+     "max_abs_diff_vs_(u8/255-0.5)/0.5": 5.9138983488082886e-08,
+     "values": 75264
+    },
+    "pos_embedding": {
+     "indices_equal": true,
+     "weights_max_abs_diff": 0.0,
+     "added_rows_max_abs_diff": 9.5367431640625e-07,
+     "edge_weight_mass_min": 1.0
+    },
+    "windows": {
+     "window_index_equal": true,
+     "cu_window_seqlens_equal": true,
+     "full_cu_seqlens_equal": true,
+     "layer_segments_follow_layer_types": true
+    },
+    "rope": {
+     "position_ids_equal": true,
+     "cos_max_abs_diff_vs_f64": 9.413780088785018e-08,
+     "sin_max_abs_diff_vs_f64": 1.1840001937213351e-07,
+     "dtype_used_by_transformers": "torch.float32"
+    },
+    "layer0": {
+     "attn_out_rel_err": 2.2386149398283988e-06,
+     "mlp_out_rel_err": 5.021559120287836e-06,
+     "out_rel_err": 3.0193861402630803e-06
+    },
+    "post": {
+     "merge_feature_major_bitexact": true,
+     "merge_patch_major_would_differ": true,
+     "adapter_rel_err": 3.984551417971677e-06,
+     "projection_rel_err": 6.942457400521591e-07,
+     "final_rel_err": 1.4386747283356016e-06,
+     "final_row_rms_min_max": [
+      0.9998513192080298,
+      0.9999995750444877
+     ]
+    },
+    "pass": true
+   },
+   "sanity": {
+    "patch_embed.pre_pos": {
+     "finite": true,
+     "row_l2_min": 33.8595845494921,
+     "row_l2_mean": 47.94369857910915,
+     "row_l2_max": 80.64321385809119,
+     "max_abs": 27.32787322998047
+    },
+    "patch_embed.post_pos": {
+     "finite": true,
+     "row_l2_min": 33.647501220383624,
+     "row_l2_mean": 47.906198377109575,
+     "row_l2_max": 80.66190272425548,
+     "max_abs": 27.324146270751953
+    },
+    "ln_pre.out": {
+     "finite": true,
+     "row_l2_min": 99.72333469939663,
+     "row_l2_mean": 127.20797378433593,
+     "row_l2_max": 156.74387286092482,
+     "max_abs": 88.3221664428711
+    },
+    "layer00.out": {
+     "finite": true,
+     "row_l2_min": 129.83697953195505,
+     "row_l2_mean": 162.8682406613637,
+     "row_l2_max": 212.2599386840938,
+     "max_abs": 100.27915954589844
+    },
+    "layer03.out": {
+     "finite": true,
+     "row_l2_min": 263.2893296751308,
+     "row_l2_mean": 330.9612453667492,
+     "row_l2_max": 455.07111897614254,
+     "max_abs": 299.47943115234375
+    },
+    "layer49.out": {
+     "finite": true,
+     "row_l2_min": 3929.7414691948284,
+     "row_l2_mean": 99481.45229272777,
+     "row_l2_max": 301843.5818501616,
+     "max_abs": 178268.125
+    },
+    "ln_post.out": {
+     "finite": true,
+     "row_l2_min": 0.7068989311664774,
+     "row_l2_mean": 1.8527372973306442,
+     "row_l2_max": 10.347442358803795,
+     "max_abs": 3.7210893630981445
+    },
+    "merge.out": {
+     "finite": true,
+     "row_l2_min": 1.652177084101305,
+     "row_l2_mean": 4.564824101829874,
+     "row_l2_max": 10.540182733532003,
+     "max_abs": 3.7210893630981445
+    },
+    "adapter.out": {
+     "finite": true,
+     "row_l2_min": 0.9944035207673867,
+     "row_l2_mean": 7.498759384868928,
+     "row_l2_max": 22.062338470552426,
+     "max_abs": 1.598910927772522
+    },
+    "projection.out": {
+     "finite": true,
+     "row_l2_min": 14.959458319562858,
+     "row_l2_mean": 94.6772649564166,
+     "row_l2_max": 279.8464589462146,
+     "max_abs": 50.96751403808594
+    },
+    "perception_emb_norm.out": {
+     "finite": true,
+     "row_l2_min": 81.5721867266064,
+     "row_l2_mean": 81.58265990231062,
+     "row_l2_max": 81.5842839947891,
+     "max_abs": 25.838346481323242
+    },
+    "uniform_patches": 0,
+    "final_rows_pairwise_cosine_mean": 0.4815296120258215,
+    "final_rows_pairwise_cosine_min_max": [
+     0.22316762898594264,
+     0.9269425290333445
+    ]
+   },
+   "pil_lanczos_vs_processor": {
+    "max_abs_diff": 1,
+    "fraction_values_differing": 0.0008769132653061224,
+    "resize_was_noop": false
+   },
+   "forward_seconds": 0.3
+  },
+  "b_square448": {
+   "what": "448x448 square: no-op resize, identity pos-emb table, one 32x32 window (window and full layers coincide), 256 tokens",
+   "png": "large/b_square448.png",
+   "safetensors": "large/b_square448.safetensors",
+   "png_sha256": "05a39f22e77be813c52c5219f381fd5822bed0dd81cb73632ef0b416c7a4e40b",
+   "safetensors_sha256": "af875d288037e7e9c31616a3b13843648c675562e9ab5c32b2f0e42c643b56d7",
+   "safetensors_bytes": 119274368,
+   "source_size_wh": [
+    448,
+    448
+   ],
+   "resized_size_hw": [
+    448,
+    448
+   ],
+   "grid_thw": [
+    1,
+    32,
+    32
+   ],
+   "n_patches": 1024,
+   "n_image_tokens": 256,
+   "prompt_tokens": 258,
+   "window_cu_seqlens": [
+    0,
+    1024
+   ],
+   "full_cu_seqlens": [
+    0,
+    1024
+   ],
+   "tensors": {
+    "patch_embed.pre_pos": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -130083.78593625868,
+     "sum_sq": 1184008.1524170397,
+     "max_abs": 25.90077781677246,
+     "doc": "patch_embedding Linear output, before the position embedding (raster order)"
+    },
+    "patch_embed.post_pos": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -106358.77572662133,
+     "sum_sq": 1183333.6769726127,
+     "max_abs": 25.91860008239746,
+     "doc": "after adding the interpolated position embedding (raster order)"
+    },
+    "ln_pre.out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -9818.106763042655,
+     "sum_sq": 14146571.454307038,
+     "max_abs": 89.76677703857422,
+     "doc": "after ln_pre (raster order); layer 0's input is ln_pre.out[window.index]"
+    },
+    "rope.position_ids": {
+     "shape": [
+      1024,
+      2
+     ],
+     "dtype": "int64",
+     "sum": 33792.0,
+     "sum_sq": 732160.0,
+     "max_abs": 32.0,
+     "doc": "(w+1, h+1) per token, in window order"
+    },
+    "rope.cos": {
+     "shape": [
+      1024,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 63129.30775535107,
+     "sum_sq": 77119.89084171361,
+     "max_abs": 1.0,
+     "doc": "cos used by every layer [n, 96], window order, float32 (this run's hidden dtype)"
+    },
+    "rope.sin": {
+     "shape": [
+      1024,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 17114.084366364405,
+     "sum_sq": 21184.110004131744,
+     "max_abs": 0.9999926686286926,
+     "doc": "sin, same"
+    },
+    "layer00.norm1_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 24195.362992344373,
+     "sum_sq": 179480.85625976176,
+     "max_abs": 11.155509948730469,
+     "doc": "layer 0 internals, window order: norm1 output"
+    },
+    "layer00.q_proj_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 18430.05542776288,
+     "sum_sq": 1782286.9446647663,
+     "max_abs": 7.472054958343506,
+     "doc": "q_proj output before RoPE (rows in stored half-split order)"
+    },
+    "layer00.k_proj_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 681.793330945125,
+     "sum_sq": 4919308.484783973,
+     "max_abs": 12.4682035446167,
+     "doc": "k_proj output before RoPE"
+    },
+    "layer00.v_proj_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -17323.74744047421,
+     "sum_sq": 325706.56716549787,
+     "max_abs": 9.61926555633545,
+     "doc": "v_proj output"
+    },
+    "layer00.attn_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 214367.1983557496,
+     "sum_sq": 3536615.5063251145,
+     "max_abs": 28.895532608032227,
+     "doc": "attention output after proj, before the residual add"
+    },
+    "layer00.norm2_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -1288.0271045387703,
+     "sum_sq": 235887.71093417762,
+     "max_abs": 16.789091110229492,
+     "doc": "norm2 output (of input + attn_out)"
+    },
+    "layer00.mlp_out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -720.0844531719331,
+     "sum_sq": 8661763.106751507,
+     "max_abs": 102.18596649169922,
+     "doc": "fc2(gelu(fc1(.))) output, before the residual add"
+    },
+    "layer00.out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 203829.00705955143,
+     "sum_sq": 24824065.523898877,
+     "max_abs": 140.93597412109375,
+     "doc": "output of layer 0 (window attention), window order"
+    },
+    "layer03.out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 288378.0167329534,
+     "sum_sq": 101826869.81490257,
+     "max_abs": 333.1667785644531,
+     "doc": "output of layer 3 (first full-attention layer), window order"
+    },
+    "layer49.out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 144145918.4668152,
+     "sum_sq": 44104635961708.66,
+     "max_abs": 200076.59375,
+     "doc": "output of layer 49 (last, full attention), window order"
+    },
+    "ln_post.out": {
+     "shape": [
+      1024,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 981.7889199781712,
+     "sum_sq": 19998.890026765082,
+     "max_abs": 12.573613166809082,
+     "doc": "after un-permuting (raster order) and ln_post"
+    },
+    "adapter.out": {
+     "shape": [
+      256,
+      4096
+     ],
+     "dtype": "float32",
+     "sum": 178857.22723849482,
+     "sum_sq": 345931.02936054225,
+     "max_abs": 13.548755645751953,
+     "doc": "gelu(fc2(gelu(fc1(.)))) [n_tokens, 4096]"
+    },
+    "projection.out": {
+     "shape": [
+      256,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": -39845.87945708158,
+     "sum_sq": 37042990.20487011,
+     "max_abs": 444.7456970214844,
+     "doc": "vision_projection [n_tokens, 6656]"
+    },
+    "perception_emb_norm.out": {
+     "shape": [
+      256,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": -13489.184995551164,
+     "sum_sq": 1702973.7579765285,
+     "max_abs": 29.390689849853516,
+     "doc": "FINAL: scale-free RMSNorm; the rows that replace the image tokens' embeddings"
+    },
+    "merge.out": {
+     "shape": [
+      256,
+      6144
+     ],
+     "dtype": "float32",
+     "sum": 981.7889199781712,
+     "sum_sq": 19998.890026765086,
+     "max_abs": 12.573613166809082,
+     "doc": "after the 2x2 feature-major merge [n_tokens, 6144] (vision_tower last_hidden_state)"
+    },
+    "pos_interp.indices": {
+     "shape": [
+      1024,
+      4
+     ],
+     "dtype": "int64",
+     "sum": 2160576.0,
+     "sum_sq": 1496598656.0,
+     "max_abs": 1023.0,
+     "doc": "the 4 bilinear taps per patch into the 32x32 table (row*32 + col), clamped"
+    },
+    "pos_interp.weights": {
+     "shape": [
+      1024,
+      4
+     ],
+     "dtype": "float32",
+     "sum": 1024.0,
+     "sum_sq": 1024.0,
+     "max_abs": 1.0,
+     "doc": "their weights (out-of-range taps weigh 0)"
+    },
+    "window.index": {
+     "shape": [
+      1024
+     ],
+     "dtype": "int64",
+     "sum": 523776.0,
+     "sum_sq": 357389824.0,
+     "max_abs": 1023.0,
+     "doc": "window_index: raster index of each token in window order"
+    },
+    "window.cu_seqlens": {
+     "shape": [
+      2
+     ],
+     "dtype": "int64",
+     "sum": 1024.0,
+     "sum_sq": 1048576.0,
+     "max_abs": 1024.0,
+     "doc": "segment boundaries of the window-attention layers"
+    },
+    "full.cu_seqlens": {
+     "shape": [
+      2
+     ],
+     "dtype": "int64",
+     "sum": 1024.0,
+     "sum_sq": 1048576.0,
+     "max_abs": 1024.0,
+     "doc": "segment boundaries of the full-attention layers (3, 7, ..., 47, 49)"
+    },
+    "merge.shuffle_index": {
+     "shape": [
+      1024
+     ],
+     "dtype": "int64",
+     "sum": 523776.0,
+     "sum_sq": 357389824.0,
+     "max_abs": 1023.0,
+     "doc": "the pixel-shuffle gather: 2x2 blocks row-major, (0,0),(0,1),(1,0),(1,1) within"
+    },
+    "pixel_values": {
+     "shape": [
+      1024,
+      1176
+     ],
+     "dtype": "float32",
+     "sum": 483433.03445202205,
+     "sum_sq": 397302.42761847656,
+     "max_abs": 1.0,
+     "doc": "processor output [n_patches, 1176], raster patch order, feature t*588 + c*196 + y*14 + x"
+    },
+    "image_grid_thw": {
+     "shape": [
+      1,
+      3
+     ],
+     "dtype": "int64",
+     "sum": 65.0,
+     "sum_sq": 2049.0,
+     "max_abs": 32.0,
+     "doc": "(t, h, w) in 14-px patches"
+    },
+    "resized_rgb_u8": {
+     "shape": [
+      448,
+      448,
+      3
+     ],
+     "dtype": "uint8",
+     "sum": 107588135.0,
+     "sum_sq": 20876214863.0,
+     "max_abs": 255.0,
+     "doc": "the processor's resized image [H', W', 3] uint8 (torchvision Lanczos, antialias)"
+    },
+    "rope.cos_bf16": {
+     "shape": [
+      1024,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 63140.291015625,
+     "sum_sq": 77140.15105238557,
+     "max_abs": 1.0,
+     "doc": "rope.cos rounded to bfloat16 (what transformers uses when it runs in bfloat16)"
+    },
+    "rope.sin_bf16": {
+     "shape": [
+      1024,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 17112.451171875,
+     "sum_sq": 21183.678012745455,
+     "max_abs": 1.0,
+     "doc": "rope.sin rounded to bfloat16"
+    }
+   },
+   "spec_checks": {
+    "pixels": {
+     "patch_order_and_fused_formula_bitexact": true,
+     "fused_formula": "(u8 - 127.5) / 127.5 in float32",
+     "mismatches_vs_(u8/255-0.5)/0.5": 481102,
+     "mismatches_vs_(u8*(1/255)-0.5)/0.5": 1116584,
+     "max_abs_diff_vs_(u8/255-0.5)/0.5": 5.9138983488082886e-08,
+     "values": 1204224
+    },
+    "pos_embedding": {
+     "indices_equal": true,
+     "weights_max_abs_diff": 0.0,
+     "added_rows_max_abs_diff": 9.5367431640625e-07,
+     "edge_weight_mass_min": 1.0
+    },
+    "windows": {
+     "window_index_equal": true,
+     "cu_window_seqlens_equal": true,
+     "full_cu_seqlens_equal": true,
+     "layer_segments_follow_layer_types": true
+    },
+    "rope": {
+     "position_ids_equal": true,
+     "cos_max_abs_diff_vs_f64": 9.540127542118082e-07,
+     "sin_max_abs_diff_vs_f64": 4.766002531311764e-07,
+     "dtype_used_by_transformers": "torch.float32"
+    },
+    "layer0": {
+     "attn_out_rel_err": 2.1502585147784737e-06,
+     "mlp_out_rel_err": 3.2397036606518404e-06,
+     "out_rel_err": 2.422023694506415e-06
+    },
+    "post": {
+     "merge_feature_major_bitexact": true,
+     "merge_patch_major_would_differ": true,
+     "adapter_rel_err": 3.0550630552138454e-06,
+     "projection_rel_err": 1.0936291244732015e-06,
+     "final_rel_err": 2.3270977905043666e-06,
+     "final_row_rms_min_max": [
+      0.9975512462517648,
+      0.9999999922746435
+     ]
+    },
+    "pass": true
+   },
+   "sanity": {
+    "patch_embed.pre_pos": {
+     "finite": true,
+     "row_l2_min": 20.512910089597266,
+     "row_l2_mean": 31.669767752919046,
+     "row_l2_max": 89.3124341916798,
+     "max_abs": 25.90077781677246
+    },
+    "patch_embed.post_pos": {
+     "finite": true,
+     "row_l2_min": 20.4290446510288,
+     "row_l2_mean": 31.645786257010172,
+     "row_l2_max": 89.28099803637568,
+     "max_abs": 25.91860008239746
+    },
+    "ln_pre.out": {
+     "finite": true,
+     "row_l2_min": 100.95400090053383,
+     "row_l2_mean": 116.54632077626871,
+     "row_l2_max": 173.97348428874682,
+     "max_abs": 89.76677703857422
+    },
+    "layer00.out": {
+     "finite": true,
+     "row_l2_min": 128.5332031000477,
+     "row_l2_mean": 153.07655487427448,
+     "row_l2_max": 300.77391114901303,
+     "max_abs": 140.93597412109375
+    },
+    "layer03.out": {
+     "finite": true,
+     "row_l2_min": 264.7911566991483,
+     "row_l2_mean": 311.188975684947,
+     "row_l2_max": 522.6152704327758,
+     "max_abs": 333.1667785644531
+    },
+    "layer49.out": {
+     "finite": true,
+     "row_l2_min": 890.0426300084978,
+     "row_l2_mean": 167229.6036517957,
+     "row_l2_max": 338580.57879764837,
+     "max_abs": 200076.59375
+    },
+    "ln_post.out": {
+     "finite": true,
+     "row_l2_min": 0.7440334659555436,
+     "row_l2_mean": 2.253017594641351,
+     "row_l2_max": 34.99812893972126,
+     "max_abs": 12.573613166809082
+    },
+    "merge.out": {
+     "finite": true,
+     "row_l2_min": 1.554406624981535,
+     "row_l2_mean": 5.864767888372828,
+     "row_l2_max": 35.37155876783745,
+     "max_abs": 12.573613166809082
+    },
+    "adapter.out": {
+     "finite": true,
+     "row_l2_min": 0.4119436945177732,
+     "row_l2_mean": 16.64847655110136,
+     "row_l2_max": 187.5080920629537,
+     "max_abs": 13.548755645751953
+    },
+    "projection.out": {
+     "finite": true,
+     "row_l2_min": 3.6797682167773886,
+     "row_l2_mean": 177.22061295401605,
+     "row_l2_max": 2075.5461932700196,
+     "max_abs": 444.7456970214844
+    },
+    "perception_emb_norm.out": {
+     "finite": true,
+     "row_l2_min": 81.38453039304913,
+     "row_l2_mean": 81.56126206255729,
+     "row_l2_max": 81.58431728720988,
+     "max_abs": 29.390689849853516
+    },
+    "uniform_patches": 0,
+    "final_rows_pairwise_cosine_mean": 0.39896617842371723,
+    "final_rows_pairwise_cosine_min_max": [
+     -0.0296227781521783,
+     0.9889108887411828
+    ]
+   },
+   "pil_lanczos_vs_processor": {
+    "max_abs_diff": 0,
+    "fraction_values_differing": 0.0,
+    "resize_was_noop": true
+   },
+   "forward_seconds": 1.7
+  },
+  "c_screen1280x720": {
+   "what": "1280x720 screenshot-like: Lanczos upscale to 1288x728, 6 ragged windows, pos-emb interpolation at 52x92, 1196 tokens",
+   "png": "large/c_screen1280x720.png",
+   "safetensors": "large/c_screen1280x720.safetensors",
+   "png_sha256": "ecb9714a7c206e4a09d7abeeef4027313583f4ded6f4dd778b5d9c51997f7ea0",
+   "safetensors_sha256": "77c9604b078328b078947303a7fa96d7ca98f8b3bf5882704ca6603cd0446368",
+   "safetensors_bytes": 557224216,
+   "source_size_wh": [
+    1280,
+    720
+   ],
+   "resized_size_hw": [
+    728,
+    1288
+   ],
+   "grid_thw": [
+    1,
+    52,
+    92
+   ],
+   "n_patches": 4784,
+   "n_image_tokens": 1196,
+   "prompt_tokens": 1198,
+   "window_cu_seqlens": [
+    0,
+    1024,
+    2048,
+    2944,
+    3584,
+    4224,
+    4784
+   ],
+   "full_cu_seqlens": [
+    0,
+    4784
+   ],
+   "tensors": {
+    "patch_embed.pre_pos": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -1320880.4609779567,
+     "sum_sq": 7554163.4433129765,
+     "max_abs": 30.8232421875,
+     "doc": "patch_embedding Linear output, before the position embedding (raster order)"
+    },
+    "patch_embed.post_pos": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -1211708.0070067388,
+     "sum_sq": 7525449.620587787,
+     "max_abs": 30.852344512939453,
+     "doc": "after adding the interpolated position embedding (raster order)"
+    },
+    "ln_pre.out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 253380.24491385667,
+     "sum_sq": 58099093.16941544,
+     "max_abs": 90.93675231933594,
+     "doc": "after ln_pre (raster order); layer 0's input is ln_pre.out[window.index]"
+    },
+    "rope.position_ids": {
+     "shape": [
+      4784,
+      2
+     ],
+     "dtype": "int64",
+     "sum": 349232.0,
+     "sum_sq": 18155280.0,
+     "max_abs": 92.0,
+     "doc": "(w+1, h+1) per token, in window order"
+    },
+    "rope.cos": {
+     "shape": [
+      4784,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 256968.22227461543,
+     "sum_sq": 341221.75822564634,
+     "max_abs": 1.0,
+     "doc": "cos used by every layer [n, 96], window order, float32 (this run's hidden dtype)"
+    },
+    "rope.sin": {
+     "shape": [
+      4784,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 77724.6331115407,
+     "sum_sq": 118042.24484422796,
+     "max_abs": 0.9999980926513672,
+     "doc": "sin, same"
+    },
+    "layer00.norm1_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 162210.27715066422,
+     "sum_sq": 1076523.4359035888,
+     "max_abs": 12.118791580200195,
+     "doc": "layer 0 internals, window order: norm1 output"
+    },
+    "layer00.q_proj_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 98331.74600300356,
+     "sum_sq": 9621587.733899742,
+     "max_abs": 7.514806747436523,
+     "doc": "q_proj output before RoPE (rows in stored half-split order)"
+    },
+    "layer00.k_proj_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -39211.294705763416,
+     "sum_sq": 23930984.17687586,
+     "max_abs": 12.434235572814941,
+     "doc": "k_proj output before RoPE"
+    },
+    "layer00.v_proj_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -95929.1753602606,
+     "sum_sq": 1525968.6787595078,
+     "max_abs": 9.368351936340332,
+     "doc": "v_proj output"
+    },
+    "layer00.attn_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1282200.2915434383,
+     "sum_sq": 17612512.581457026,
+     "max_abs": 29.23946189880371,
+     "doc": "attention output after proj, before the residual add"
+    },
+    "layer00.norm2_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 3057.8642016650842,
+     "sum_sq": 937121.5106927496,
+     "max_abs": 17.049915313720703,
+     "doc": "norm2 output (of input + attn_out)"
+    },
+    "layer00.mlp_out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": -62443.005471605094,
+     "sum_sq": 38688042.11743375,
+     "max_abs": 100.1406021118164,
+     "doc": "fc2(gelu(fc1(.))) output, before the residual add"
+    },
+    "layer00.out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1473137.530984555,
+     "sum_sq": 117736465.43616731,
+     "max_abs": 139.24545288085938,
+     "doc": "output of layer 0 (window attention), window order"
+    },
+    "layer03.out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 1930338.9810848967,
+     "sum_sq": 520514319.1032984,
+     "max_abs": 375.53912353515625,
+     "doc": "output of layer 3 (first full-attention layer), window order"
+    },
+    "layer49.out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 601803153.7617066,
+     "sum_sq": 178630472376862.9,
+     "max_abs": 200747.8125,
+     "doc": "output of layer 49 (last, full attention), window order"
+    },
+    "ln_post.out": {
+     "shape": [
+      4784,
+      1536
+     ],
+     "dtype": "float32",
+     "sum": 7614.8538954733085,
+     "sum_sq": 103183.984867366,
+     "max_abs": 46.983909606933594,
+     "doc": "after un-permuting (raster order) and ln_post"
+    },
+    "adapter.out": {
+     "shape": [
+      1196,
+      4096
+     ],
+     "dtype": "float32",
+     "sum": 1021965.269453685,
+     "sum_sq": 2032721.0983337327,
+     "max_abs": 35.399845123291016,
+     "doc": "gelu(fc2(gelu(fc1(.)))) [n_tokens, 4096]"
+    },
+    "projection.out": {
+     "shape": [
+      1196,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": -87246.38122983533,
+     "sum_sq": 264689968.1557225,
+     "max_abs": 1187.142578125,
+     "doc": "vision_projection [n_tokens, 6656]"
+    },
+    "perception_emb_norm.out": {
+     "shape": [
+      1196,
+      6656
+     ],
+     "dtype": "float32",
+     "sum": 3281.2711380867904,
+     "sum_sq": 7958164.5254013045,
+     "max_abs": 32.32281494140625,
+     "doc": "FINAL: scale-free RMSNorm; the rows that replace the image tokens' embeddings"
+    },
+    "merge.out": {
+     "shape": [
+      1196,
+      6144
+     ],
+     "dtype": "float32",
+     "sum": 7614.8538954733085,
+     "sum_sq": 103183.984867366,
+     "max_abs": 46.983909606933594,
+     "doc": "after the 2x2 feature-major merge [n_tokens, 6144] (vision_tower last_hidden_state)"
+    },
+    "pos_interp.indices": {
+     "shape": [
+      4784,
+      4
+     ],
+     "dtype": "int64",
+     "sum": 9788064.0,
+     "sum_sq": 6674194528.0,
+     "max_abs": 1023.0,
+     "doc": "the 4 bilinear taps per patch into the 32x32 table (row*32 + col), clamped"
+    },
+    "pos_interp.weights": {
+     "shape": [
+      4784,
+      4
+     ],
+     "dtype": "float32",
+     "sum": 4714.953161376121,
+     "sum_sq": 2110.1930126796906,
+     "max_abs": 0.9406355619430542,
+     "doc": "their weights (out-of-range taps weigh 0)"
+    },
+    "window.index": {
+     "shape": [
+      4784
+     ],
+     "dtype": "int64",
+     "sum": 11440936.0,
+     "sum_sq": 36485144904.0,
+     "max_abs": 4783.0,
+     "doc": "window_index: raster index of each token in window order"
+    },
+    "window.cu_seqlens": {
+     "shape": [
+      7
+     ],
+     "dtype": "int64",
+     "sum": 18608.0,
+     "sum_sq": 67483904.0,
+     "max_abs": 4784.0,
+     "doc": "segment boundaries of the window-attention layers"
+    },
+    "full.cu_seqlens": {
+     "shape": [
+      2
+     ],
+     "dtype": "int64",
+     "sum": 4784.0,
+     "sum_sq": 22886656.0,
+     "max_abs": 4784.0,
+     "doc": "segment boundaries of the full-attention layers (3, 7, ..., 47, 49)"
+    },
+    "merge.shuffle_index": {
+     "shape": [
+      4784
+     ],
+     "dtype": "int64",
+     "sum": 11440936.0,
+     "sum_sq": 36485144904.0,
+     "max_abs": 4783.0,
+     "doc": "the pixel-shuffle gather: 2x2 blocks row-major, (0,0),(0,1),(1,0),(1,1) within"
+    },
+    "pixel_values": {
+     "shape": [
+      4784,
+      1176
+     ],
+     "dtype": "float32",
+     "sum": 4572933.021251075,
+     "sum_sq": 4655675.051180581,
+     "max_abs": 1.0,
+     "doc": "processor output [n_patches, 1176], raster patch order, feature t*588 + c*196 + y*14 + x"
+    },
+    "image_grid_thw": {
+     "shape": [
+      1,
+      3
+     ],
+     "dtype": "int64",
+     "sum": 145.0,
+     "sum_sq": 11169.0,
+     "max_abs": 92.0,
+     "doc": "(t, h, w) in 14-px patches"
+    },
+    "resized_rgb_u8": {
+     "shape": [
+      728,
+      1288,
+      3
+     ],
+     "dtype": "uint8",
+     "sum": 650180959.0,
+     "sum_sq": 157909351781.0,
+     "max_abs": 255.0,
+     "doc": "the processor's resized image [H', W', 3] uint8 (torchvision Lanczos, antialias)"
+    },
+    "rope.cos_bf16": {
+     "shape": [
+      4784,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 257015.65295410156,
+     "sum_sq": 341306.02638290264,
+     "max_abs": 1.0,
+     "doc": "rope.cos rounded to bfloat16 (what transformers uses when it runs in bfloat16)"
+    },
+    "rope.sin_bf16": {
+     "shape": [
+      4784,
+      96
+     ],
+     "dtype": "float32",
+     "sum": 77717.5249633789,
+     "sum_sq": 118053.9998557521,
+     "max_abs": 1.0,
+     "doc": "rope.sin rounded to bfloat16"
+    }
+   },
+   "spec_checks": {
+    "pixels": {
+     "patch_order_and_fused_formula_bitexact": true,
+     "fused_formula": "(u8 - 127.5) / 127.5 in float32",
+     "mismatches_vs_(u8/255-0.5)/0.5": 220248,
+     "mismatches_vs_(u8*(1/255)-0.5)/0.5": 3388972,
+     "max_abs_diff_vs_(u8/255-0.5)/0.5": 5.9138983488082886e-08,
+     "values": 5625984
+    },
+    "pos_embedding": {
+     "indices_equal": true,
+     "weights_max_abs_diff": 0.0,
+     "added_rows_max_abs_diff": 9.552898063702742e-07,
+     "edge_weight_mass_min": 0.544313907623291
+    },
+    "windows": {
+     "window_index_equal": true,
+     "cu_window_seqlens_equal": true,
+     "full_cu_seqlens_equal": true,
+     "layer_segments_follow_layer_types": true
+    },
+    "rope": {
+     "position_ids_equal": true,
+     "cos_max_abs_diff_vs_f64": 1.902968690729867e-06,
+     "sin_max_abs_diff_vs_f64": 1.9067557611301966e-06,
+     "dtype_used_by_transformers": "torch.float32"
+    },
+    "layer0": {
+     "attn_out_rel_err": 2.549578271573352e-06,
+     "mlp_out_rel_err": 4.213828006258559e-06,
+     "out_rel_err": 2.930055760373082e-06
+    },
+    "post": {
+     "merge_feature_major_bitexact": true,
+     "merge_patch_major_would_differ": true,
+     "adapter_rel_err": 1.2365676296519623e-06,
+     "projection_rel_err": 9.992524453763243e-07,
+     "final_rel_err": 2.421704282890817e-06,
+     "final_row_rms_min_max": [
+      0.9984197754297304,
+      0.9999999983022329
+     ]
+    },
+    "pass": true
+   },
+   "sanity": {
+    "patch_embed.pre_pos": {
+     "finite": true,
+     "row_l2_min": 10.331181302400253,
+     "row_l2_mean": 38.90259146149183,
+     "row_l2_max": 78.83470258220751,
+     "max_abs": 30.8232421875
+    },
+    "patch_embed.post_pos": {
+     "finite": true,
+     "row_l2_min": 10.229156398253703,
+     "row_l2_mean": 38.8238210436678,
+     "row_l2_max": 78.81317505550699,
+     "max_abs": 30.852344512939453
+    },
+    "ln_pre.out": {
+     "finite": true,
+     "row_l2_min": 97.77779378792624,
+     "row_l2_mean": 108.96874544871478,
+     "row_l2_max": 171.8962217101714,
+     "max_abs": 90.93675231933594
+    },
+    "layer00.out": {
+     "finite": true,
+     "row_l2_min": 131.4874474036367,
+     "row_l2_mean": 153.17801604841543,
+     "row_l2_max": 289.72287740218326,
+     "max_abs": 139.24545288085938
+    },
+    "layer03.out": {
+     "finite": true,
+     "row_l2_min": 274.78770914865663,
+     "row_l2_mean": 322.93057194791004,
+     "row_l2_max": 577.5469930016426,
+     "max_abs": 375.53912353515625
+    },
+    "layer49.out": {
+     "finite": true,
+     "row_l2_min": 653.8411993529102,
+     "row_l2_mean": 148637.3255826334,
+     "row_l2_max": 339903.9504285331,
+     "max_abs": 200747.8125
+    },
+    "ln_post.out": {
+     "finite": true,
+     "row_l2_min": 0.6863133753618821,
+     "row_l2_mean": 2.323349754896771,
+     "row_l2_max": 79.17538971966322,
+     "max_abs": 46.983909606933594
+    },
+    "merge.out": {
+     "finite": true,
+     "row_l2_min": 1.492275167638248,
+     "row_l2_mean": 6.06585211678435,
+     "row_l2_max": 92.1176581924415,
+     "max_abs": 46.983909606933594
+    },
+    "adapter.out": {
+     "finite": true,
+     "row_l2_min": 0.4229092126895673,
+     "row_l2_mean": 19.77165151125774,
+     "row_l2_max": 370.2513930162302,
+     "max_abs": 35.399845123291016
+    },
+    "projection.out": {
+     "finite": true,
+     "row_l2_min": 4.583710740920768,
+     "row_l2_mean": 230.44782753063254,
+     "row_l2_max": 4427.439751762685,
+     "max_abs": 1187.142578125
+    },
+    "perception_emb_norm.out": {
+     "finite": true,
+     "row_l2_min": 81.45539184702645,
+     "row_l2_mean": 81.57195145500401,
+     "row_l2_max": 81.58432042219583,
+     "max_abs": 32.32281494140625
+    },
+    "uniform_patches": 659,
+    "uniform_patches_identical_pixels_give_identical_pre_pos_rows": true,
+    "final_rows_pairwise_cosine_mean": 0.3925263028386229,
+    "final_rows_pairwise_cosine_min_max": [
+     -0.04195062057964581,
+     0.9786587270334649
+    ]
+   },
+   "pil_lanczos_vs_processor": {
+    "max_abs_diff": 2,
+    "fraction_values_differing": 0.00146214422223739,
+    "resize_was_noop": false
+   },
+   "forward_seconds": 8.2
+  }
+ },
+ "natural_photo_sanity": {
+  "source_size_wh": [
+   640,
+   640
+  ],
+  "grid_thw": [
+   1,
+   46,
+   46
+  ],
+  "patch_embed.pre_pos": {
+   "finite": true,
+   "row_l2_min": 13.552654893267285,
+   "row_l2_mean": 31.932865264056417,
+   "row_l2_max": 69.27675659568833,
+   "max_abs": 34.48628234863281
+  },
+  "patch_embed.post_pos": {
+   "finite": true,
+   "row_l2_min": 13.694320302613127,
+   "row_l2_mean": 32.019062112231204,
+   "row_l2_max": 69.39734011107277,
+   "max_abs": 34.51042175292969
+  },
+  "ln_pre.out": {
+   "finite": true,
+   "row_l2_min": 98.08876008159756,
+   "row_l2_mean": 117.56973121151921,
+   "row_l2_max": 162.76920853721265,
+   "max_abs": 104.35875701904297
+  },
+  "layer00.out": {
+   "finite": true,
+   "row_l2_min": 131.39011541651948,
+   "row_l2_mean": 166.93620568591064,
+   "row_l2_max": 272.92503794086434,
+   "max_abs": 127.97502136230469
+  },
+  "layer03.out": {
+   "finite": true,
+   "row_l2_min": 265.9335516567274,
+   "row_l2_mean": 343.0861571979015,
+   "row_l2_max": 482.03360800948053,
+   "max_abs": 310.15765380859375
+  },
+  "layer49.out": {
+   "finite": true,
+   "row_l2_min": 1316.4987061604,
+   "row_l2_mean": 146552.49869058476,
+   "row_l2_max": 334122.9306065243,
+   "max_abs": 197249.375
+  },
+  "ln_post.out": {
+   "finite": true,
+   "row_l2_min": 0.731014524963588,
+   "row_l2_mean": 2.1587751430819053,
+   "row_l2_max": 44.585184124644755,
+   "max_abs": 32.89372253417969
+  },
+  "merge.out": {
+   "finite": true,
+   "row_l2_min": 1.5654421608640294,
+   "row_l2_mean": 5.996281273378838,
+   "row_l2_max": 45.57506211724167,
+   "max_abs": 32.89372253417969
+  },
+  "adapter.out": {
+   "finite": true,
+   "row_l2_min": 0.6204528071497807,
+   "row_l2_mean": 12.55902034738029,
+   "row_l2_max": 126.34039999262916,
+   "max_abs": 29.143774032592773
+  },
+  "projection.out": {
+   "finite": true,
+   "row_l2_min": 9.188792948556472,
+   "row_l2_mean": 140.70376313395562,
+   "row_l2_max": 1226.0813412585874,
+   "max_abs": 163.34791564941406
+  },
+  "perception_emb_norm.out": {
+   "finite": true,
+   "row_l2_min": 81.55217612282752,
+   "row_l2_mean": 81.58273486960375,
+   "row_l2_max": 81.5843148568113,
+   "max_abs": 31.439401626586914
+  },
+  "uniform_patches": 140,
+  "uniform_patches_identical_pixels_give_identical_pre_pos_rows": true,
+  "final_rows_pairwise_cosine_mean": 0.4183879405890806,
+  "final_rows_pairwise_cosine_min_max": [
+   0.01903722282852131,
+   0.9881065359619001
+  ],
+  "source": "not part of the fixtures: /Library/User Pictures/Animals/Owl.heic converted to a 640x640 PNG with `sips -s format png -Z 640`, passed with --natural; sanity statistics only"
+ },
+ "generator": "muse-rs/scripts/make_vision_fixture.py",
+ "command": "cd muse-rs && nice -n 19 ~/.pyenv/versions/lmdev01/bin/python scripts/make_vision_fixture.py   (this manifest's natural_photo_sanity came from an extra --natural PATH)",
+ "checkpoint": {
+  "repo": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+  "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+  "shard": "model-00004-of-00004.safetensors",
+  "shard_sha256": "6508c18bc571cbda27c20d9108741641b9ac0cf4bc180efc1cf032512650acd5 (HF blob name)",
+  "vision_tensors_read": 1309,
+  "language_model_loaded": false
+ },
+ "versions": {
+  "python": "3.14.3",
+  "torch": "2.12.1",
+  "transformers": "5.19.0",
+  "torchvision": "0.27.1",
+  "pillow": "12.1.1",
+  "safetensors": "0.8.0",
+  "numpy": "2.4.2",
+  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O"
+ },
+ "weights": {
+  "native_transformers_load": "ValueError: Unknown quantization type, got fractional_q4",
+  "method": "dequantized in this script with packed_quant_config.json's formulas (vision_encoder), then load_state_dict(strict=True, assign=True) into transformers' muse_glimmer modules",
+  "load": {
+   "tensor_kinds": {
+    "bf16": 509,
+    "int4_affine": 200,
+    "int8_symmetric": 100
+   },
+   "key_mismatch": {
+    "vision_tower": {
+     "missing": [],
+     "unexpected": []
+    },
+    "vision_adapter": {
+     "missing": [],
+     "unexpected": []
+    },
+    "vision_projection": {
+     "missing": [],
+     "unexpected": []
+    }
+   }
+  },
+  "int4_affine": "q = low nibble (even col) / high nibble (odd col); w = bf16(q * scale + min), f32 math",
+  "int8_symmetric": "w = bf16(int8 * scale), f32 math, int8 read signed",
+  "row_order": "q_proj/k_proj rows, scales, mins and biases used as stored (half-split order), no permutation",
+  "hand_check": {
+   "entries": [
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 0,
+     "byte": 185,
+     "code": 9,
+     "scale": 0.00814056396484375,
+     "min": -0.058685302734375,
+     "dequant_bf16": 0.01458740234375,
+     "loaded": 0.01458740234375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 1,
+     "byte": 185,
+     "code": 11,
+     "scale": 0.00814056396484375,
+     "min": -0.058685302734375,
+     "dequant_bf16": 0.0308837890625,
+     "loaded": 0.0308837890625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 2,
+     "byte": 88,
+     "code": 8,
+     "scale": 0.00814056396484375,
+     "min": -0.058685302734375,
+     "dequant_bf16": 0.006439208984375,
+     "loaded": 0.006439208984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 30,
+     "byte": 104,
+     "code": 8,
+     "scale": 0.00814056396484375,
+     "min": -0.058685302734375,
+     "dequant_bf16": 0.006439208984375,
+     "loaded": 0.006439208984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 31,
+     "byte": 104,
+     "code": 6,
+     "scale": 0.00814056396484375,
+     "min": -0.058685302734375,
+     "dequant_bf16": -0.00982666015625,
+     "loaded": -0.00982666015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 32,
+     "byte": 84,
+     "code": 4,
+     "scale": 0.00873565673828125,
+     "min": -0.05474853515625,
+     "dequant_bf16": -0.019775390625,
+     "loaded": -0.019775390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 33,
+     "byte": 84,
+     "code": 5,
+     "scale": 0.00873565673828125,
+     "min": -0.05474853515625,
+     "dequant_bf16": -0.01104736328125,
+     "loaded": -0.01104736328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 1534,
+     "byte": 70,
+     "code": 6,
+     "scale": 0.0076904296875,
+     "min": -0.04376220703125,
+     "dequant_bf16": 0.00238037109375,
+     "loaded": 0.00238037109375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 0,
+     "col": 1535,
+     "byte": 70,
+     "code": 4,
+     "scale": 0.0076904296875,
+     "min": -0.04376220703125,
+     "dequant_bf16": -0.01300048828125,
+     "loaded": -0.01300048828125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 0,
+     "byte": 200,
+     "code": 8,
+     "scale": 0.017730712890625,
+     "min": -0.190185546875,
+     "dequant_bf16": -0.04833984375,
+     "loaded": -0.04833984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 1,
+     "byte": 200,
+     "code": 12,
+     "scale": 0.017730712890625,
+     "min": -0.190185546875,
+     "dequant_bf16": 0.0225830078125,
+     "loaded": 0.0225830078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 2,
+     "byte": 231,
+     "code": 7,
+     "scale": 0.017730712890625,
+     "min": -0.190185546875,
+     "dequant_bf16": -0.06591796875,
+     "loaded": -0.06591796875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 30,
+     "byte": 137,
+     "code": 9,
+     "scale": 0.017730712890625,
+     "min": -0.190185546875,
+     "dequant_bf16": -0.0306396484375,
+     "loaded": -0.0306396484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 31,
+     "byte": 137,
+     "code": 8,
+     "scale": 0.017730712890625,
+     "min": -0.190185546875,
+     "dequant_bf16": -0.04833984375,
+     "loaded": -0.04833984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 32,
+     "byte": 170,
+     "code": 10,
+     "scale": 0.017852783203125,
+     "min": -0.1888427734375,
+     "dequant_bf16": -0.01031494140625,
+     "loaded": -0.01031494140625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 33,
+     "byte": 170,
+     "code": 10,
+     "scale": 0.017852783203125,
+     "min": -0.1888427734375,
+     "dequant_bf16": -0.01031494140625,
+     "loaded": -0.01031494140625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 1534,
+     "byte": 68,
+     "code": 4,
+     "scale": 0.01143646240234375,
+     "min": -0.068359375,
+     "dequant_bf16": -0.0225830078125,
+     "loaded": -0.0225830078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1,
+     "col": 1535,
+     "byte": 68,
+     "code": 4,
+     "scale": 0.01143646240234375,
+     "min": -0.068359375,
+     "dequant_bf16": -0.0225830078125,
+     "loaded": -0.0225830078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 0,
+     "byte": 106,
+     "code": 10,
+     "scale": 0.005107879638671875,
+     "min": -0.045562744140625,
+     "dequant_bf16": 0.005523681640625,
+     "loaded": 0.005523681640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 1,
+     "byte": 106,
+     "code": 6,
+     "scale": 0.005107879638671875,
+     "min": -0.045562744140625,
+     "dequant_bf16": -0.014892578125,
+     "loaded": -0.014892578125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 2,
+     "byte": 140,
+     "code": 12,
+     "scale": 0.005107879638671875,
+     "min": -0.045562744140625,
+     "dequant_bf16": 0.0157470703125,
+     "loaded": 0.0157470703125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 30,
+     "byte": 142,
+     "code": 14,
+     "scale": 0.005107879638671875,
+     "min": -0.045562744140625,
+     "dequant_bf16": 0.0260009765625,
+     "loaded": 0.0260009765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 31,
+     "byte": 142,
+     "code": 8,
+     "scale": 0.005107879638671875,
+     "min": -0.045562744140625,
+     "dequant_bf16": -0.00469970703125,
+     "loaded": -0.00469970703125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 32,
+     "byte": 137,
+     "code": 9,
+     "scale": 0.005832672119140625,
+     "min": -0.044677734375,
+     "dequant_bf16": 0.0078125,
+     "loaded": 0.0078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 33,
+     "byte": 137,
+     "code": 8,
+     "scale": 0.005832672119140625,
+     "min": -0.044677734375,
+     "dequant_bf16": 0.001983642578125,
+     "loaded": 0.001983642578125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 1534,
+     "byte": 38,
+     "code": 6,
+     "scale": 0.0102386474609375,
+     "min": -0.04315185546875,
+     "dequant_bf16": 0.018310546875,
+     "loaded": 0.018310546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 777,
+     "col": 1535,
+     "byte": 38,
+     "code": 2,
+     "scale": 0.0102386474609375,
+     "min": -0.04315185546875,
+     "dequant_bf16": -0.022705078125,
+     "loaded": -0.022705078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 0,
+     "byte": 6,
+     "code": 6,
+     "scale": 0.0084991455078125,
+     "min": -0.041015625,
+     "dequant_bf16": 0.010009765625,
+     "loaded": 0.010009765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 1,
+     "byte": 6,
+     "code": 0,
+     "scale": 0.0084991455078125,
+     "min": -0.041015625,
+     "dequant_bf16": -0.041015625,
+     "loaded": -0.041015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 2,
+     "byte": 225,
+     "code": 1,
+     "scale": 0.0084991455078125,
+     "min": -0.041015625,
+     "dequant_bf16": -0.032470703125,
+     "loaded": -0.032470703125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 30,
+     "byte": 53,
+     "code": 5,
+     "scale": 0.0084991455078125,
+     "min": -0.041015625,
+     "dequant_bf16": 0.0014801025390625,
+     "loaded": 0.0014801025390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 31,
+     "byte": 53,
+     "code": 3,
+     "scale": 0.0084991455078125,
+     "min": -0.041015625,
+     "dequant_bf16": -0.0155029296875,
+     "loaded": -0.0155029296875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 32,
+     "byte": 55,
+     "code": 7,
+     "scale": 0.00974273681640625,
+     "min": -0.06732177734375,
+     "dequant_bf16": 0.00087738037109375,
+     "loaded": 0.00087738037109375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 33,
+     "byte": 55,
+     "code": 3,
+     "scale": 0.00974273681640625,
+     "min": -0.06732177734375,
+     "dequant_bf16": -0.0380859375,
+     "loaded": -0.0380859375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 1534,
+     "byte": 81,
+     "code": 1,
+     "scale": 0.0071258544921875,
+     "min": -0.043701171875,
+     "dequant_bf16": -0.03662109375,
+     "loaded": -0.03662109375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.q_proj",
+     "row": 1535,
+     "col": 1535,
+     "byte": 81,
+     "code": 5,
+     "scale": 0.0071258544921875,
+     "min": -0.043701171875,
+     "dequant_bf16": -0.008056640625,
+     "loaded": -0.008056640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 0,
+     "int8": 1,
+     "scale": 0.0006699562072753906,
+     "dequant_bf16": 0.00067138671875,
+     "loaded": 0.00067138671875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 1,
+     "int8": 36,
+     "scale": 0.0006699562072753906,
+     "dequant_bf16": 0.024169921875,
+     "loaded": 0.024169921875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 2,
+     "int8": -42,
+     "scale": 0.0006699562072753906,
+     "dequant_bf16": -0.0281982421875,
+     "loaded": -0.0281982421875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 30,
+     "int8": -8,
+     "scale": 0.0006699562072753906,
+     "dequant_bf16": -0.00537109375,
+     "loaded": -0.00537109375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 31,
+     "int8": -31,
+     "scale": 0.0006699562072753906,
+     "dequant_bf16": -0.020751953125,
+     "loaded": -0.020751953125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 32,
+     "int8": 20,
+     "scale": 0.00032401084899902344,
+     "dequant_bf16": 0.0064697265625,
+     "loaded": 0.0064697265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 33,
+     "int8": -104,
+     "scale": 0.00032401084899902344,
+     "dequant_bf16": -0.03369140625,
+     "loaded": -0.03369140625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 1534,
+     "int8": -12,
+     "scale": 0.0005102157592773438,
+     "dequant_bf16": -0.006134033203125,
+     "loaded": -0.006134033203125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 0,
+     "col": 1535,
+     "int8": 23,
+     "scale": 0.0005102157592773438,
+     "dequant_bf16": 0.01171875,
+     "loaded": 0.01171875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 0,
+     "int8": 11,
+     "scale": 0.0004711151123046875,
+     "dequant_bf16": 0.00518798828125,
+     "loaded": 0.00518798828125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 1,
+     "int8": 57,
+     "scale": 0.0004711151123046875,
+     "dequant_bf16": 0.02685546875,
+     "loaded": 0.02685546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 2,
+     "int8": -28,
+     "scale": 0.0004711151123046875,
+     "dequant_bf16": -0.01318359375,
+     "loaded": -0.01318359375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 30,
+     "int8": 32,
+     "scale": 0.0004711151123046875,
+     "dequant_bf16": 0.01507568359375,
+     "loaded": 0.01507568359375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 31,
+     "int8": 21,
+     "scale": 0.0004711151123046875,
+     "dequant_bf16": 0.0098876953125,
+     "loaded": 0.0098876953125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 32,
+     "int8": 28,
+     "scale": 0.0002846717834472656,
+     "dequant_bf16": 0.00799560546875,
+     "loaded": 0.00799560546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 33,
+     "int8": 26,
+     "scale": 0.0002846717834472656,
+     "dequant_bf16": 0.007415771484375,
+     "loaded": 0.007415771484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 1534,
+     "int8": 90,
+     "scale": 0.00047898292541503906,
+     "dequant_bf16": 0.043212890625,
+     "loaded": 0.043212890625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1,
+     "col": 1535,
+     "int8": 13,
+     "scale": 0.00047898292541503906,
+     "dequant_bf16": 0.0062255859375,
+     "loaded": 0.0062255859375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 0,
+     "int8": 59,
+     "scale": 0.0004949569702148438,
+     "dequant_bf16": 0.0291748046875,
+     "loaded": 0.0291748046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 1,
+     "int8": -49,
+     "scale": 0.0004949569702148438,
+     "dequant_bf16": -0.0242919921875,
+     "loaded": -0.0242919921875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 2,
+     "int8": 81,
+     "scale": 0.0004949569702148438,
+     "dequant_bf16": 0.0400390625,
+     "loaded": 0.0400390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 30,
+     "int8": 82,
+     "scale": 0.0004949569702148438,
+     "dequant_bf16": 0.04052734375,
+     "loaded": 0.04052734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 31,
+     "int8": 28,
+     "scale": 0.0004949569702148438,
+     "dequant_bf16": 0.01385498046875,
+     "loaded": 0.01385498046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 32,
+     "int8": 54,
+     "scale": 0.0005998611450195312,
+     "dequant_bf16": 0.032470703125,
+     "loaded": 0.032470703125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 33,
+     "int8": -45,
+     "scale": 0.0005998611450195312,
+     "dequant_bf16": -0.0269775390625,
+     "loaded": -0.0269775390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 1534,
+     "int8": 8,
+     "scale": 0.000453948974609375,
+     "dequant_bf16": 0.003631591796875,
+     "loaded": 0.003631591796875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 777,
+     "col": 1535,
+     "int8": -41,
+     "scale": 0.000453948974609375,
+     "dequant_bf16": -0.0185546875,
+     "loaded": -0.0185546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 0,
+     "int8": 11,
+     "scale": 0.00026226043701171875,
+     "dequant_bf16": 0.0028839111328125,
+     "loaded": 0.0028839111328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 1,
+     "int8": 35,
+     "scale": 0.00026226043701171875,
+     "dequant_bf16": 0.0091552734375,
+     "loaded": 0.0091552734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 2,
+     "int8": 17,
+     "scale": 0.00026226043701171875,
+     "dequant_bf16": 0.00445556640625,
+     "loaded": 0.00445556640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 30,
+     "int8": -6,
+     "scale": 0.00026226043701171875,
+     "dequant_bf16": -0.0015716552734375,
+     "loaded": -0.0015716552734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 31,
+     "int8": -14,
+     "scale": 0.00026226043701171875,
+     "dequant_bf16": -0.0036773681640625,
+     "loaded": -0.0036773681640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 32,
+     "int8": -12,
+     "scale": 0.00028324127197265625,
+     "dequant_bf16": -0.0034027099609375,
+     "loaded": -0.0034027099609375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 33,
+     "int8": -21,
+     "scale": 0.00028324127197265625,
+     "dequant_bf16": -0.005950927734375,
+     "loaded": -0.005950927734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 1534,
+     "int8": 42,
+     "scale": 0.0005660057067871094,
+     "dequant_bf16": 0.0238037109375,
+     "loaded": 0.0238037109375
+    },
+    {
+     "tensor": "model.vision_tower.layers.0.attn.v_proj",
+     "row": 1535,
+     "col": 1535,
+     "int8": -15,
+     "scale": 0.0005660057067871094,
+     "dequant_bf16": -0.00848388671875,
+     "loaded": -0.00848388671875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 0,
+     "byte": 87,
+     "code": 7,
+     "scale": 0.0160980224609375,
+     "min": -0.07647705078125,
+     "dequant_bf16": 0.0361328125,
+     "loaded": 0.0361328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 1,
+     "byte": 87,
+     "code": 5,
+     "scale": 0.0160980224609375,
+     "min": -0.07647705078125,
+     "dequant_bf16": 0.0040283203125,
+     "loaded": 0.0040283203125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 2,
+     "byte": 1,
+     "code": 1,
+     "scale": 0.0160980224609375,
+     "min": -0.07647705078125,
+     "dequant_bf16": -0.060302734375,
+     "loaded": -0.060302734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 30,
+     "byte": 46,
+     "code": 14,
+     "scale": 0.0160980224609375,
+     "min": -0.07647705078125,
+     "dequant_bf16": 0.1484375,
+     "loaded": 0.1484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 31,
+     "byte": 46,
+     "code": 2,
+     "scale": 0.0160980224609375,
+     "min": -0.07647705078125,
+     "dequant_bf16": -0.044189453125,
+     "loaded": -0.044189453125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 32,
+     "byte": 115,
+     "code": 3,
+     "scale": 0.00963592529296875,
+     "min": -0.07415771484375,
+     "dequant_bf16": -0.045166015625,
+     "loaded": -0.045166015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 33,
+     "byte": 115,
+     "code": 7,
+     "scale": 0.00963592529296875,
+     "min": -0.07415771484375,
+     "dequant_bf16": -0.0067138671875,
+     "loaded": -0.0067138671875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 1534,
+     "byte": 116,
+     "code": 4,
+     "scale": 0.01203155517578125,
+     "min": -0.0679931640625,
+     "dequant_bf16": -0.0198974609375,
+     "loaded": -0.0198974609375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 0,
+     "col": 1535,
+     "byte": 116,
+     "code": 7,
+     "scale": 0.01203155517578125,
+     "min": -0.0679931640625,
+     "dequant_bf16": 0.0162353515625,
+     "loaded": 0.0162353515625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 0,
+     "byte": 249,
+     "code": 9,
+     "scale": 0.01105499267578125,
+     "min": -0.0928955078125,
+     "dequant_bf16": 0.006591796875,
+     "loaded": 0.006591796875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 1,
+     "byte": 249,
+     "code": 15,
+     "scale": 0.01105499267578125,
+     "min": -0.0928955078125,
+     "dequant_bf16": 0.07275390625,
+     "loaded": 0.07275390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 2,
+     "byte": 56,
+     "code": 8,
+     "scale": 0.01105499267578125,
+     "min": -0.0928955078125,
+     "dequant_bf16": -0.00445556640625,
+     "loaded": -0.00445556640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 30,
+     "byte": 101,
+     "code": 5,
+     "scale": 0.01105499267578125,
+     "min": -0.0928955078125,
+     "dequant_bf16": -0.03759765625,
+     "loaded": -0.03759765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 31,
+     "byte": 101,
+     "code": 6,
+     "scale": 0.01105499267578125,
+     "min": -0.0928955078125,
+     "dequant_bf16": -0.026611328125,
+     "loaded": -0.026611328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 32,
+     "byte": 88,
+     "code": 8,
+     "scale": 0.01427459716796875,
+     "min": -0.094482421875,
+     "dequant_bf16": 0.019775390625,
+     "loaded": 0.019775390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 33,
+     "byte": 88,
+     "code": 5,
+     "scale": 0.01427459716796875,
+     "min": -0.094482421875,
+     "dequant_bf16": -0.0230712890625,
+     "loaded": -0.0230712890625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 1534,
+     "byte": 171,
+     "code": 11,
+     "scale": 0.014923095703125,
+     "min": -0.15771484375,
+     "dequant_bf16": 0.006439208984375,
+     "loaded": 0.006439208984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1,
+     "col": 1535,
+     "byte": 171,
+     "code": 10,
+     "scale": 0.014923095703125,
+     "min": -0.15771484375,
+     "dequant_bf16": -0.00848388671875,
+     "loaded": -0.00848388671875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 0,
+     "byte": 120,
+     "code": 8,
+     "scale": 0.01079559326171875,
+     "min": -0.06756591796875,
+     "dequant_bf16": 0.018798828125,
+     "loaded": 0.018798828125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 1,
+     "byte": 120,
+     "code": 7,
+     "scale": 0.01079559326171875,
+     "min": -0.06756591796875,
+     "dequant_bf16": 0.00799560546875,
+     "loaded": 0.00799560546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 2,
+     "byte": 95,
+     "code": 15,
+     "scale": 0.01079559326171875,
+     "min": -0.06756591796875,
+     "dequant_bf16": 0.09423828125,
+     "loaded": 0.09423828125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 30,
+     "byte": 144,
+     "code": 0,
+     "scale": 0.01079559326171875,
+     "min": -0.06756591796875,
+     "dequant_bf16": -0.0673828125,
+     "loaded": -0.0673828125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 31,
+     "byte": 144,
+     "code": 9,
+     "scale": 0.01079559326171875,
+     "min": -0.06756591796875,
+     "dequant_bf16": 0.029541015625,
+     "loaded": 0.029541015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 32,
+     "byte": 14,
+     "code": 14,
+     "scale": 0.0131988525390625,
+     "min": -0.10791015625,
+     "dequant_bf16": 0.07666015625,
+     "loaded": 0.07666015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 33,
+     "byte": 14,
+     "code": 0,
+     "scale": 0.0131988525390625,
+     "min": -0.10791015625,
+     "dequant_bf16": -0.10791015625,
+     "loaded": -0.10791015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 1534,
+     "byte": 14,
+     "code": 14,
+     "scale": 0.009613037109375,
+     "min": -0.0819091796875,
+     "dequant_bf16": 0.052734375,
+     "loaded": 0.052734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 777,
+     "col": 1535,
+     "byte": 14,
+     "code": 0,
+     "scale": 0.009613037109375,
+     "min": -0.0819091796875,
+     "dequant_bf16": -0.08203125,
+     "loaded": -0.08203125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 0,
+     "byte": 24,
+     "code": 8,
+     "scale": 0.01611328125,
+     "min": -0.09661865234375,
+     "dequant_bf16": 0.0322265625,
+     "loaded": 0.0322265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 1,
+     "byte": 24,
+     "code": 1,
+     "scale": 0.01611328125,
+     "min": -0.09661865234375,
+     "dequant_bf16": -0.08056640625,
+     "loaded": -0.08056640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 2,
+     "byte": 53,
+     "code": 5,
+     "scale": 0.01611328125,
+     "min": -0.09661865234375,
+     "dequant_bf16": -0.01611328125,
+     "loaded": -0.01611328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 30,
+     "byte": 52,
+     "code": 4,
+     "scale": 0.01611328125,
+     "min": -0.09661865234375,
+     "dequant_bf16": -0.0322265625,
+     "loaded": -0.0322265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 31,
+     "byte": 52,
+     "code": 3,
+     "scale": 0.01611328125,
+     "min": -0.09661865234375,
+     "dequant_bf16": -0.04833984375,
+     "loaded": -0.04833984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 32,
+     "byte": 117,
+     "code": 5,
+     "scale": 0.01708984375,
+     "min": -0.09808349609375,
+     "dequant_bf16": -0.01263427734375,
+     "loaded": -0.01263427734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 33,
+     "byte": 117,
+     "code": 7,
+     "scale": 0.01708984375,
+     "min": -0.09808349609375,
+     "dequant_bf16": 0.021484375,
+     "loaded": 0.021484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 1534,
+     "byte": 114,
+     "code": 2,
+     "scale": 0.01338958740234375,
+     "min": -0.08502197265625,
+     "dequant_bf16": -0.058349609375,
+     "loaded": -0.058349609375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc1",
+     "row": 1535,
+     "col": 1535,
+     "byte": 114,
+     "code": 7,
+     "scale": 0.01338958740234375,
+     "min": -0.08502197265625,
+     "dequant_bf16": 0.00872802734375,
+     "loaded": 0.00872802734375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 0,
+     "int8": 11,
+     "scale": 0.0009074211120605469,
+     "dequant_bf16": 0.010009765625,
+     "loaded": 0.010009765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 1,
+     "int8": -19,
+     "scale": 0.0009074211120605469,
+     "dequant_bf16": -0.0172119140625,
+     "loaded": -0.0172119140625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 2,
+     "int8": 7,
+     "scale": 0.0009074211120605469,
+     "dequant_bf16": 0.00634765625,
+     "loaded": 0.00634765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 30,
+     "int8": -4,
+     "scale": 0.0009074211120605469,
+     "dequant_bf16": -0.003631591796875,
+     "loaded": -0.003631591796875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 31,
+     "int8": 59,
+     "scale": 0.0009074211120605469,
+     "dequant_bf16": 0.053466796875,
+     "loaded": 0.053466796875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 32,
+     "int8": 33,
+     "scale": 0.0007429122924804688,
+     "dequant_bf16": 0.0245361328125,
+     "loaded": 0.0245361328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 33,
+     "int8": 24,
+     "scale": 0.0007429122924804688,
+     "dequant_bf16": 0.017822265625,
+     "loaded": 0.017822265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 1534,
+     "int8": -68,
+     "scale": 0.0006947517395019531,
+     "dequant_bf16": -0.04736328125,
+     "loaded": -0.04736328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 1535,
+     "int8": 40,
+     "scale": 0.0006947517395019531,
+     "dequant_bf16": 0.02783203125,
+     "loaded": 0.02783203125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 8958,
+     "int8": 86,
+     "scale": 0.0009751319885253906,
+     "dequant_bf16": 0.083984375,
+     "loaded": 0.083984375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 0,
+     "col": 8959,
+     "int8": -24,
+     "scale": 0.0009751319885253906,
+     "dequant_bf16": -0.0234375,
+     "loaded": -0.0234375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 0,
+     "int8": -13,
+     "scale": 0.0010118484497070312,
+     "dequant_bf16": -0.01318359375,
+     "loaded": -0.01318359375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 1,
+     "int8": -29,
+     "scale": 0.0010118484497070312,
+     "dequant_bf16": -0.029296875,
+     "loaded": -0.029296875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 2,
+     "int8": 69,
+     "scale": 0.0010118484497070312,
+     "dequant_bf16": 0.06982421875,
+     "loaded": 0.06982421875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 30,
+     "int8": -7,
+     "scale": 0.0010118484497070312,
+     "dequant_bf16": -0.007080078125,
+     "loaded": -0.007080078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 31,
+     "int8": -19,
+     "scale": 0.0010118484497070312,
+     "dequant_bf16": -0.0191650390625,
+     "loaded": -0.0191650390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 32,
+     "int8": -11,
+     "scale": 0.0009756088256835938,
+     "dequant_bf16": -0.0107421875,
+     "loaded": -0.0107421875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 33,
+     "int8": 20,
+     "scale": 0.0009756088256835938,
+     "dequant_bf16": 0.01953125,
+     "loaded": 0.01953125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 1534,
+     "int8": 57,
+     "scale": 0.0008320808410644531,
+     "dequant_bf16": 0.04736328125,
+     "loaded": 0.04736328125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 1535,
+     "int8": 127,
+     "scale": 0.0008320808410644531,
+     "dequant_bf16": 0.10546875,
+     "loaded": 0.10546875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 8958,
+     "int8": 22,
+     "scale": 0.0010776519775390625,
+     "dequant_bf16": 0.023681640625,
+     "loaded": 0.023681640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1,
+     "col": 8959,
+     "int8": 50,
+     "scale": 0.0010776519775390625,
+     "dequant_bf16": 0.053955078125,
+     "loaded": 0.053955078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 0,
+     "int8": 34,
+     "scale": 0.0009055137634277344,
+     "dequant_bf16": 0.03076171875,
+     "loaded": 0.03076171875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 1,
+     "int8": 44,
+     "scale": 0.0009055137634277344,
+     "dequant_bf16": 0.039794921875,
+     "loaded": 0.039794921875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 2,
+     "int8": -7,
+     "scale": 0.0009055137634277344,
+     "dequant_bf16": -0.00634765625,
+     "loaded": -0.00634765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 30,
+     "int8": -45,
+     "scale": 0.0009055137634277344,
+     "dequant_bf16": -0.040771484375,
+     "loaded": -0.040771484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 31,
+     "int8": -78,
+     "scale": 0.0009055137634277344,
+     "dequant_bf16": -0.07080078125,
+     "loaded": -0.07080078125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 32,
+     "int8": -10,
+     "scale": 0.000995635986328125,
+     "dequant_bf16": -0.00994873046875,
+     "loaded": -0.00994873046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 33,
+     "int8": 50,
+     "scale": 0.000995635986328125,
+     "dequant_bf16": 0.0498046875,
+     "loaded": 0.0498046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 1534,
+     "int8": 40,
+     "scale": 0.0008182525634765625,
+     "dequant_bf16": 0.03271484375,
+     "loaded": 0.03271484375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 1535,
+     "int8": -18,
+     "scale": 0.0008182525634765625,
+     "dequant_bf16": -0.01470947265625,
+     "loaded": -0.01470947265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 8958,
+     "int8": -11,
+     "scale": 0.0010786056518554688,
+     "dequant_bf16": -0.0118408203125,
+     "loaded": -0.0118408203125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 777,
+     "col": 8959,
+     "int8": -10,
+     "scale": 0.0010786056518554688,
+     "dequant_bf16": -0.01080322265625,
+     "loaded": -0.01080322265625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 0,
+     "int8": -1,
+     "scale": 0.0006232261657714844,
+     "dequant_bf16": -0.000621795654296875,
+     "loaded": -0.000621795654296875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 1,
+     "int8": 18,
+     "scale": 0.0006232261657714844,
+     "dequant_bf16": 0.01123046875,
+     "loaded": 0.01123046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 2,
+     "int8": 9,
+     "scale": 0.0006232261657714844,
+     "dequant_bf16": 0.005615234375,
+     "loaded": 0.005615234375
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 30,
+     "int8": -127,
+     "scale": 0.0006232261657714844,
+     "dequant_bf16": -0.0791015625,
+     "loaded": -0.0791015625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 31,
+     "int8": -27,
+     "scale": 0.0006232261657714844,
+     "dequant_bf16": -0.016845703125,
+     "loaded": -0.016845703125
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 32,
+     "int8": 30,
+     "scale": 0.0013751983642578125,
+     "dequant_bf16": 0.041259765625,
+     "loaded": 0.041259765625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 33,
+     "int8": 34,
+     "scale": 0.0013751983642578125,
+     "dequant_bf16": 0.046875,
+     "loaded": 0.046875
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 1534,
+     "int8": -51,
+     "scale": 0.0007853507995605469,
+     "dequant_bf16": -0.0400390625,
+     "loaded": -0.0400390625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 1535,
+     "int8": -33,
+     "scale": 0.0007853507995605469,
+     "dequant_bf16": -0.02587890625,
+     "loaded": -0.02587890625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 8958,
+     "int8": -61,
+     "scale": 0.000911712646484375,
+     "dequant_bf16": -0.0556640625,
+     "loaded": -0.0556640625
+    },
+    {
+     "tensor": "model.vision_tower.layers.49.mlp.fc2",
+     "row": 1535,
+     "col": 8959,
+     "int8": 24,
+     "scale": 0.000911712646484375,
+     "dequant_bf16": 0.0218505859375,
+     "loaded": 0.0218505859375
+    }
+   ],
+   "max_abs_diff": 0.0,
+   "pass": true
+  },
+  "quant_stats": {
+   "int8_min": -127,
+   "int8_max": 127,
+   "int8_count_minus128": 0,
+   "int4_code_hist": [
+    42845648,
+    26831605,
+    39716898,
+    55413692,
+    72364972,
+    88420712,
+    100987312,
+    107496451,
+    106102897,
+    97625313,
+    83945571,
+    67653991,
+    51229861,
+    36523361,
+    30998499,
+    33865617
+   ],
+   "scale_min": 3.081560134887695e-05,
+   "scale_max": 0.38623046875,
+   "scale_negative": 0,
+   "scale_zero": 0,
+   "wmin_min": -3.07421875,
+   "wmin_max": -0.0001577138900756836,
+   "wmin_positive": 0
+  },
+  "nibble_alignment": {
+   "q_vs_v": {
+    "median_corr_documented_order": -0.2961909621953964,
+    "median_corr_swapped_order": 0.014588437508791685,
+    "layers_where_documented_has_larger_abs_corr": 48,
+    "layers": 50
+   },
+   "k_vs_v": {
+    "median_corr_documented_order": -0.6516212522983551,
+    "median_corr_swapped_order": 0.01670861942693591,
+    "layers_where_documented_has_larger_abs_corr": 50,
+    "layers": 50
+   },
+   "proj_vs_v_rows": {
+    "median_corr_documented_order": 0.9353456199169159,
+    "median_corr_swapped_order": 0.7223811149597168,
+    "layers_where_documented_has_larger_abs_corr": 50,
+    "layers": 50
+   }
+  }
+ },
+ "precision": {
+  "compute": "float32 everywhere on the CPU (torch.set_num_threads(6)); transformers' default for this checkpoint would be bfloat16 (config.json dtype)",
+  "weights": "the bfloat16 values packed_quant_config.json's dequant formulas produce, held in float32 (exact); bf16 tensors (patch embedder, norms, biases, adapter, projection) upcast exactly",
+  "attention": "attn_implementation=sdpa (torch CPU), per-segment, non-causal, scale 96**-0.5",
+  "rope_cos_sin": "float32: modeling_muse_glimmer.py:765 casts cos/sin to the hidden dtype, which is float32 here; rope.cos_bf16 / rope.sin_bf16 hold the bfloat16 rounding transformers would use in bfloat16",
+  "pixels": "processor output (float32), torchvision 0.27.1 Lanczos on CPU (no BICUBIC fallback)",
+  "processor_warnings": []
+ },
+ "variants_of_a": {
+  "file": "large/a_square_variants.safetensors",
+  "vs_reference": {
+   "bf16_compute_rope_dtype": "torch.bfloat16",
+   "f32_compute_bf16_rope": {
+    "max_abs_diff": 0.1309579610824585,
+    "rel_err": 0.005068356877136816,
+    "rms_diff": 0.003961602533432528,
+    "min_row_cosine": 0.9999694514249838
+   },
+   "bf16_compute": {
+    "max_abs_diff": 1.9116535186767578,
+    "rel_err": 0.07398513368719474,
+    "rms_diff": 0.06328963165189144,
+    "min_row_cosine": 0.9840841514178569
+   },
+   "f32_unrounded_dequant": {
+    "max_abs_diff": 0.10435295104980469,
+    "rel_err": 0.004038685336355956,
+    "rms_diff": 0.0041187883357557,
+    "min_row_cosine": 0.9999627229886756
+   },
+   "planted_bug_swapped_nibbles": {
+    "max_abs_diff": 29.276330947875977,
+    "rel_err": 1.1330574488982033,
+    "rms_diff": 1.2324707760657974,
+    "min_row_cosine": 0.08240512699416297
+   }
+  },
+  "notes": {
+   "f32_compute_bf16_rope": "float32 run with cos/sin rounded to bfloat16",
+   "bf16_compute": "all vision weights and activations in bfloat16 (transformers' default dtype), rotary inv_freq float32, CPU kernels",
+   "f32_unrounded_dequant": "q*scale+min and int8*scale kept in float32 (no bfloat16 cast): what an in-register f32 dequant computes",
+   "planted_bug_swapped_nibbles": "nibbles swapped in all 200 int4 modules; not saved, shows the fixture pins nibble order"
+  }
+ },
+ "smart_resize_square_ties": {
+  "floor_wins": [
+   1,
+   4,
+   6,
+   8,
+   10,
+   12,
+   14,
+   17,
+   19,
+   21,
+   23,
+   25,
+   28,
+   30,
+   32,
+   34,
+   37,
+   39,
+   41,
+   43,
+   45,
+   47,
+   50,
+   52,
+   54,
+   56,
+   59,
+   61,
+   63
+  ],
+  "ceil_wins": [
+   2,
+   3,
+   5,
+   7,
+   9,
+   11,
+   13,
+   15,
+   16,
+   18,
+   20,
+   22,
+   24,
+   26,
+   27,
+   29,
+   31,
+   33,
+   35,
+   36,
+   38,
+   40,
+   42,
+   44,
+   46,
+   48,
+   49,
+   51,
+   53,
+   55,
+   57,
+   58,
+   60,
+   62
+  ],
+  "candidate_order_example_f4": [
+   [
+    4,
+    4
+   ],
+   [
+    4,
+    5
+   ],
+   [
+    5,
+    4
+   ],
+   [
+    5,
+    5
+   ]
+  ]
+ },
+ "timings": {
+  "load_and_dequantize_s": 2.1,
+  "forward_a_square_s": 0.3,
+  "spec_checks_a_square_s": 0.1,
+  "forward_b_square448_s": 1.7,
+  "spec_checks_b_square448_s": 0.2,
+  "forward_c_screen1280x720_s": 8.2,
+  "spec_checks_c_screen1280x720_s": 1.0,
+  "variants_s": 3.1,
+  "total_s": 22.1
+ },
+ "peak_rss_gib": 12.15,
+ "tensor_docs": {
+  "pixel_values": "processor output [n_patches, 1176], raster patch order, feature t*588 + c*196 + y*14 + x",
+  "image_grid_thw": "(t, h, w) in 14-px patches",
+  "resized_rgb_u8": "the processor's resized image [H', W', 3] uint8 (torchvision Lanczos, antialias)",
+  "patch_embed.pre_pos": "patch_embedding Linear output, before the position embedding (raster order)",
+  "patch_embed.post_pos": "after adding the interpolated position embedding (raster order)",
+  "pos_interp.indices": "the 4 bilinear taps per patch into the 32x32 table (row*32 + col), clamped",
+  "pos_interp.weights": "their weights (out-of-range taps weigh 0)",
+  "ln_pre.out": "after ln_pre (raster order); layer 0's input is ln_pre.out[window.index]",
+  "rope.position_ids": "(w+1, h+1) per token, in window order",
+  "rope.cos": "cos used by every layer [n, 96], window order, float32 (this run's hidden dtype)",
+  "rope.sin": "sin, same",
+  "rope.cos_bf16": "rope.cos rounded to bfloat16 (what transformers uses when it runs in bfloat16)",
+  "rope.sin_bf16": "rope.sin rounded to bfloat16",
+  "window.index": "window_index: raster index of each token in window order",
+  "window.cu_seqlens": "segment boundaries of the window-attention layers",
+  "full.cu_seqlens": "segment boundaries of the full-attention layers (3, 7, ..., 47, 49)",
+  "merge.shuffle_index": "the pixel-shuffle gather: 2x2 blocks row-major, (0,0),(0,1),(1,0),(1,1) within",
+  "layer00.norm1_out": "layer 0 internals, window order: norm1 output",
+  "layer00.q_proj_out": "q_proj output before RoPE (rows in stored half-split order)",
+  "layer00.k_proj_out": "k_proj output before RoPE",
+  "layer00.v_proj_out": "v_proj output",
+  "layer00.attn_out": "attention output after proj, before the residual add",
+  "layer00.norm2_out": "norm2 output (of input + attn_out)",
+  "layer00.mlp_out": "fc2(gelu(fc1(.))) output, before the residual add",
+  "layer00.out": "output of layer 0 (window attention), window order",
+  "layer03.out": "output of layer 3 (first full-attention layer), window order",
+  "layer49.out": "output of layer 49 (last, full attention), window order",
+  "ln_post.out": "after un-permuting (raster order) and ln_post",
+  "merge.out": "after the 2x2 feature-major merge [n_tokens, 6144] (vision_tower last_hidden_state)",
+  "adapter.out": "gelu(fc2(gelu(fc1(.)))) [n_tokens, 4096]",
+  "projection.out": "vision_projection [n_tokens, 6656]",
+  "perception_emb_norm.out": "FINAL: scale-free RMSNorm; the rows that replace the image tokens' embeddings"
+ },
+ "integer_tensors": "image_grid_thw, pos_interp.indices, rope.position_ids, window.*, full.cu_seqlens and merge.shuffle_index are int64; resized_rgb_u8 is uint8; everything else float32",
+ "open_questions_spec_section_10": {
+  "1_cos_sin_precision": {
+   "status": "resolved for these fixtures",
+   "resolution": "fixtures use float32 cos/sin (float32 run; modeling_muse_glimmer.py:765 casts to the hidden dtype). bfloat16-rounded copies are stored as rope.cos_bf16/rope.sin_bf16. Effect on A's final rows of bf16 cos/sin alone: {\"max_abs_diff\": 0.1309579610824585, \"rel_err\": 0.005068356877136816, \"rms_diff\": 0.003961602533432528, \"min_row_cosine\": 0.9999694514249838}"
+  },
+  "2_lanczos": {
+   "status": "measured",
+   "resolution": "pixel_values come from torchvision 0.27.1's Lanczos (CPU, antialias). PIL's Lanczos on the same PNGs differs by: {\"a_square\": {\"max_abs_diff\": 1, \"fraction_values_differing\": 0.0008769132653061224, \"resize_was_noop\": false}, \"b_square448\": {\"max_abs_diff\": 0, \"fraction_values_differing\": 0.0, \"resize_was_noop\": true}, \"c_screen1280x720\": {\"max_abs_diff\": 2, \"fraction_values_differing\": 0.00146214422223739, \"resize_was_noop\": false}}. Test the encoder from the fixture's pixel_values; test the Rust resize against resized_rgb_u8 with a +-LSB tolerance."
+  },
+  "3_smart_resize_ties": {
+   "status": "resolved (pinned by image A)",
+   "resolution": "every square input whose side/28 is not an integer is an exact tie between (f,f) and (f+1,f+1); transformers keeps the first in CPython set order, which is irregular in f (table in smart_resize_square_ties). A (126x126, f=4) resolves to [112, 112]. Rust must reproduce the table, not floor or ceil."
+  },
+  "4_use_ij_pos_encoding_and_video_compression_ratio": {
+   "status": "left open",
+   "resolution": "still unread by transformers 5.19.0; pos-emb gather row*32+col confirmed (spec check pos_embedding.indices_equal). Video is out of scope here."
+  },
+  "5_window_pad_quirk": {
+   "status": "resolved",
+   "resolution": "(-g) % 32 padding reproduces transformers' window_index and cu_window_seqlens exactly on all images; C: [0, 1024, 2048, 2944, 3584, 4224, 4784]"
+  },
+  "6_square_pos_table": {
+   "status": "not an issue",
+   "resolution": "the checkpoint's table is 32x32"
+  },
+  "7_window_size_32": {
+   "status": "resolved",
+   "resolution": "windows of 32x32 patches confirmed on C (cu_window_seqlens above)"
+  },
+  "8_residual_precision": {
+   "status": "data recorded, f16 left open",
+   "resolution": "max |activation| of the layer outputs (float32 run): {\"a_square\": {\"layer00.out\": 100.27915954589844, \"layer03.out\": 299.47943115234375, \"layer49.out\": 178268.125}, \"b_square448\": {\"layer00.out\": 140.93597412109375, \"layer03.out\": 333.1667785644531, \"layer49.out\": 200076.59375}, \"c_screen1280x720\": {\"layer00.out\": 139.24545288085938, \"layer03.out\": 375.53912353515625, \"layer49.out\": 200747.8125}} (f16 max is 65504). Full bfloat16 run vs float32 on A: {\"max_abs_diff\": 1.9116535186767578, \"rel_err\": 0.07398513368719474, \"rms_diff\": 0.06328963165189144, \"min_row_cosine\": 0.9840841514178569}"
+  },
+  "9_sliding_window_long_images": {
+   "status": "not applicable",
+   "resolution": "decoder-side; nothing to fix here"
+  },
+  "10_mlx_vlm_cannot_load": {
+   "status": "same for transformers",
+   "resolution": "transformers rejects quant_method fractional_q4 (ValueError: Unknown quantization type, got fractional_q4); weights dequantized here from packed_quant_config.json"
+  },
+  "11_video_defaults": {
+   "status": "not applicable",
+   "resolution": "images only"
+  }
+ }
+}
