@@ -216,6 +216,11 @@ The sampler draws from a generator seeded by the request's `seed`. Without the d
 `--spec-policy always`, a seed repeats a sampled reply. The adaptive policy decides from measured
 step times, so under it the same seed can take other steps and give another reply.
 
+At temperature 1 (top-k 64, top-p 0.95, effort low, 512 tokens, seeds 1 to 3, medians; M4 Pro), a
+story decodes at 19.5 tok/s and a Python module at 25.2, against 15.4 for both without the
+drafter. `--spec-policy always` gives 19.4 and 25.6. Drafting steps keep 2.1 to 4.8 tokens, and
+choosing tokens takes 0.3 to 0.5% of decoding.
+
 Sessions keep a conversation's KV cache and exact token transcript. A request that names no
 `session` is routed: to the session whose conversation it continues; else to one whose cache holds
 its prompt well past the system block; else to a new session, in place of the least recently used.
@@ -244,6 +249,16 @@ Prefix hygiene:
 - Every prompt's end is checkpointed (`Cache::checkpoint`), so a next prompt that leaves the reply
   out rewinds there. `timings.checkpoint_ms` gives the copy's time.
 
+Measured on M4 Pro with `muse-bench requests` on the 30 BFCL first prompts (130,518 tokens,
+`--sessions 2`, the two builds alternating, 3 runs each, medians). Against the phase B baseline
+(8d7023d), the date pin and snapshots (60d6329):
+- reuse 69,207 prompt tokens instead of 34,188;
+- cut the time to first token from 838.7 s to 536.9 s over all prompts, and from 37.1 s to 7.8 s
+  per prompt (median).
+
+In `muse-bench tasks` with the drafter, `checkpoint_ms` has a median of 1.6 ms and a maximum of
+9.8 ms: 0.04% of prefill and decode.
+
 Switches for experiments:
 - `--transcript client` renders every prompt from the client's messages, as llama.cpp does.
 - `--prefix-reuse off` prefills every prompt from token 0.
@@ -255,11 +270,16 @@ Switches for experiments:
 
 Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
 llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
-`tool_call_errors`. `render_ms` is the CPU time from taking a request to starting its prefill:
-routing, rendering and tokenizing the prompt, comparing it with the transcript, planning reuse. Tool calls the model wrote badly come back with an `x_error` explaining why.
-With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` those the policy
-ran plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing),
-and `spec_policy` gives the server's policy.
+`tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+`render_ms` is the CPU time from taking a request to starting its prefill: routing (and opening a
+session, if the request needs a new one), rendering and tokenizing the prompt, comparing it with
+the transcript, planning reuse. A request that opens a session spends about 95 ms there, nearly all
+of it allocating and zeroing the new session's cache and freeing the evicted one's (`sample`
+profile, 158-token prompts).
+
+With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` those the policy ran
+plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing), and
+`spec_policy` gives the server's policy.
 
 Tests (39, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template

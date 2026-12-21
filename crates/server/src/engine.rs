@@ -897,8 +897,9 @@ impl Engine {
                 "predicted_ms": decode_s * 1e3,
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
                 "queue_ms": queue_ms,
-                // from taking the request to starting its prefill, on the CPU: routing, rendering and
-                // tokenizing the prompt, comparing it with the transcript, planning reuse
+                // from taking the request to starting its prefill, on the CPU: routing (a new session
+                // allocates its cache), rendering and tokenizing the prompt, comparing it with the
+                // transcript, planning reuse
                 "render_ms": render_ms,
                 // which session, picked how (named | continues | prefix | new), and which went for it
                 "session": name,
