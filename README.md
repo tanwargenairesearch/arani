@@ -258,7 +258,9 @@ Prefix hygiene:
 
 Measured on M4 Pro with `muse-bench requests` on the 30 BFCL first prompts (130,518 tokens,
 `--sessions 2`, the two builds alternating, 3 runs each, medians). Against the phase B baseline
-(8d7023d), the date pin and snapshots (60d6329):
+(commit "server: a continuing request with changed tools or effort renders afresh"), the date pin
+and snapshots (the next commit, "server: prefix hygiene, a pinned date per session and a
+system-block snapshot"):
 - reuse 69,207 prompt tokens instead of 34,188;
 - cut the time to first token from 838.7 s to 536.9 s over all prompts, and from 37.1 s to 7.8 s
   per prompt (median).
@@ -270,10 +272,11 @@ Snapshots live in CPU memory. Each holds the sliding-window rings (98 MiB) and t
 rows up to its point (13 KiB a token): 131 MiB at 2.6k tokens, 150 MiB at 4k, 1.8 GiB at 139k, so
 four could take 7 GiB without the byte cap. `timings.snapshot_bytes` gives what all held snapshots
 take. In the runs above they came to at most 0.63 GiB (BFCL first prompts) and 0.43 GiB
-(`muse-bench tasks`). In phase C's block E (drafted `muse-bench tasks` at T 0, 3 runs, engine
-bd2b950 with server 3701ad9), the server's peak footprint was 6.63 GiB against 6.43 in phase B,
-with `kv_bytes` unchanged at 1.82 GiB. What the snapshots bought: 16,511 prompt tokens prefilled
-instead of 18,550, and a drafted time to first token of 5.13 s instead of 5.63.
+(`muse-bench tasks`). In phase C's block E (drafted `muse-bench tasks` at T 0, 3 runs, the build
+at commit "Server: a new session takes the evicted one's caches, emptied"), the server's peak
+footprint was 6.63 GiB against 6.43 in phase B, with `kv_bytes` unchanged at 1.82 GiB. What the
+snapshots bought: 16,511 prompt tokens prefilled instead of 18,550, and a drafted time to first
+token of 5.13 s instead of 5.63.
 
 Switches for experiments:
 - `--transcript client` renders every prompt from the client's messages, as llama.cpp does.
@@ -291,9 +294,10 @@ llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time
 session, if the request needs a new one), rendering and tokenizing the prompt, comparing it with
 the transcript, planning reuse. A `sample` profile put nearly all of it in allocating and zeroing
 a new session's cache and freeing the evicted one's. Measured on M4 Pro (158-token prompts, each in
-a new session, `--sessions 2`, the two builds alternating, 2 runs each, medians):
+a new session, `--sessions 2`, the two builds alternating, 2 runs each, medians), before and after
+the commit "Server: a new session takes the evicted one's caches, emptied":
 
-| request | before (bd2b950) | taking the evicted caches |
+| request | before | taking the evicted caches |
 |---|---|---|
 | evicts a session (36) | 100.4 ms | 0.1 ms |
 | opens one in a free place (4) | 90.2 ms | 89.0 ms (still allocates) |
