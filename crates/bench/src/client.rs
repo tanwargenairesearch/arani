@@ -32,6 +32,8 @@ pub struct Reply {
     pub prefill_s: Option<f64>,
     pub decode_s: Option<f64>,
     pub kv_bytes: Option<u64>,
+    /// the server's "timings" as sent (muse-server: prefix_reason, snapshots, ...), or null
+    pub timings: Value,
 }
 
 impl Reply {
@@ -80,12 +82,17 @@ impl Client {
         for (k, v) in &self.extra {
             body[k] = v.clone();
         }
+        self.post(&body)
+    }
+
+    /// Sends a request body as it is (a recorded one, say).
+    pub fn post(&self, body: &Value) -> Result<Outcome> {
         let t0 = Instant::now();
         let mut req = self.http.post(format!("{}/chat/completions", self.url)).header("Content-Type", "application/json");
         if let Some(k) = &self.key {
             req = req.header("Authorization", format!("Bearer {k}"));
         }
-        let mut resp = req.send_json(&body)?;
+        let mut resp = req.send_json(body)?;
         let status = resp.status().as_u16();
         let text = resp.body_mut().with_config().limit(256 << 20).read_to_string()?;
         let wall_s = t0.elapsed().as_secs_f64();
@@ -110,6 +117,7 @@ impl Client {
             prefill_s: timings["prompt_ms"].as_f64().map(|ms| ms / 1e3),
             decode_s: timings["predicted_ms"].as_f64().map(|ms| ms / 1e3),
             kv_bytes: timings["kv_bytes"].as_u64(),
+            timings: timings.clone(),
         }))
     }
 }

@@ -1,7 +1,7 @@
 //! muse-server: Muse Glimmer 1.5 on the Rust engine, behind an OpenAI-style chat API.
 //!
 //!     muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
-//!                 [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+//!                 [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
 //!
 //! POST /v1/chat/completions takes OpenAI chat requests, tools included, plus two extensions:
 //! "session" (default "default") and "reasoning_effort" (low | medium | high | xhigh; default
@@ -10,6 +10,9 @@
 //! those are tokenized and prefilled. Changed tools or effort render the conversation afresh.
 //! Responses carry "timings" (prefill and decode seconds and rates, and "prefix_reason": why the
 //! prompt did or didn't continue the transcript) next to "usage" (with cached tokens).
+//! A session's prompts all carry the date it started. A fresh prompt's system block (system
+//! message, tools, effort) is snapshotted where it ends, so later conversations with the same
+//! setup start there, in any session; --snapshots sets how many are kept (0: none).
 //! One engine thread owns the GPU; requests queue for it. With --draft (Meta's DFlash-2 drafter,
 //! Muse-Glimmer-1.5-30B-INT4-assistant), greedy requests (temperature 0) decode speculatively:
 //! the same tokens, several per forward; "timings" then counts drafts made and accepted.
@@ -36,6 +39,7 @@ struct Args {
     max_context: usize,
     kv: muse::KvType,
     sessions: usize,
+    snapshots: usize,
     prefill: muse::Prefill,
     draft: Option<PathBuf>,
     draft_k: usize,
@@ -49,6 +53,7 @@ fn args() -> Result<Args> {
         max_context: 65536,
         kv: muse::KvType::BF16,
         sessions: 2,
+        snapshots: engine::MAX_SNAPSHOTS,
         prefill: muse::Prefill::F16,
         draft: None,
         draft_k: 7,
@@ -62,6 +67,7 @@ fn args() -> Result<Args> {
             "--port" => a.port = val()?.parse()?,
             "--max-context" => a.max_context = val()?.parse()?,
             "--sessions" => a.sessions = val()?.parse()?,
+            "--snapshots" => a.snapshots = val()?.parse()?,
             "--draft" => a.draft = Some(PathBuf::from(val()?)),
             "--prefill" => {
                 a.prefill = match val()?.as_str() {
@@ -81,7 +87,7 @@ fn args() -> Result<Args> {
             }
             "-h" | "--help" => {
                 println!("muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]");
-                println!("            [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]");
+                println!("            [--snapshots 4] [--prefill f16|f32] [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]");
                 std::process::exit(0);
             }
             f => bail!("unknown flag {f}"),
@@ -124,6 +130,7 @@ async fn main() -> Result<()> {
     let mut eng = engine::Engine::new(muse, chat, a.max_context, a.kv, a.sessions);
     eng.drafter = drafter;
     eng.draft_k = a.draft_k;
+    eng.max_snapshots = a.snapshots;
     let (tx, rx) = mpsc::channel::<Job>();
     std::thread::spawn(move || {
         for (body, reply) in rx {

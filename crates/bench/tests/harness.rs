@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use bench::agent::Agent;
 use bench::client::Client;
-use bench::modes::scratch_dir;
+use bench::modes::{requests, scratch_dir};
 use bench::workspace::Workspace;
 use serde_json::{json, Value};
 
@@ -209,5 +209,31 @@ fn stop_reasons() {
             (r, w) => panic!("got {:?}, want {w:?}", r.map(|r| r.stop)),
         }
     }
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn recorded_requests_go_as_they_are() {
+    let d = scratch_dir("requests").unwrap();
+    let file = d.join("bodies.jsonl");
+    let a = json!({"messages": [{"role": "user", "content": "a"}], "max_tokens": 1, "session": "x", "reasoning_effort": "low"});
+    let b = json!({"model": "other", "messages": [{"role": "user", "content": "b"}], "x_id": "case_2"});
+    fs::write(&file, format!("{a}\n\n{b}\n")).unwrap();
+    let (mut r1, mut r2) = (reply(json!({"role": "assistant", "content": ""}), "length", 1000, 0), reply(json!({"role": "assistant", "content": ""}), "length", 1200, 900));
+    r1.1["timings"]["prefix_reason"] = json!("new session");
+    r2.1["timings"]["prefix_reason"] = json!("history changed");
+    r2.1["timings"]["snapshot_restored"] = json!(900);
+    let (url, seen) = scripted_server(vec![r1, r2]);
+    let mut client = Client::new(&url, "m", None);
+    client.extra.insert("temperature".into(), json!(0.7)); // not added: the bodies carry their own settings
+    let out = requests(&client, &file).unwrap();
+    let seen = seen.lock().unwrap();
+    let mut a_sent = a.clone();
+    a_sent["model"] = json!("m");
+    assert_eq!(seen[..], [a_sent, b]);
+    assert_eq!((out["prompt_tokens"].as_u64(), out["cached_tokens"].as_u64()), (Some(2200), Some(900)));
+    let rows = out["requests"].as_array().unwrap();
+    assert_eq!(rows[0]["prefix_reason"], "new session");
+    assert_eq!((rows[1]["id"].as_str(), rows[1]["prefilled"].as_u64(), rows[1]["snapshot_restored"].as_u64()), (Some("case_2"), Some(300), Some(900)));
     fs::remove_dir_all(d).unwrap();
 }

@@ -10,12 +10,15 @@
 //! tasks: the agent loop for real, greedy, on tasks with checkable outcomes: five questions about
 //! a snapshot of the repository (answers read from it), and two small projects with a planted bug
 //! and failing tests (passes if the tests pass afterwards and the test file is untouched).
+//!
+//! requests: recorded request bodies (JSON Lines), sent as they are, in order: how much of each
+//! prompt the server reused, and how long the rest took to prefill.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -382,6 +385,7 @@ pub fn tasks(client: &Client, repo: &Path, o: &TaskOpts) -> Result<Value> {
                 "per_step": run.steps.iter().map(|s| json!({
                     "prompt_tokens": s.reply.prompt_tokens, "cached": s.reply.cached_tokens, "completion_tokens": s.reply.completion_tokens,
                     "first_token_s": s.reply.first_token_s(), "decode_s": s.reply.decode_s, "wall_s": s.reply.wall_s,
+                    "prefix_reason": s.reply.timings["prefix_reason"],
                     "tool_calls": s.tool_calls, "errors": s.errors})).collect::<Vec<_>>(),
             }));
         }
@@ -391,4 +395,60 @@ pub fn tasks(client: &Client, repo: &Path, o: &TaskOpts) -> Result<Value> {
     println!("{passed}/{} passed · {minutes:.1} min", rows.len());
     let _ = fs::remove_dir_all(&tmp);
     Ok(json!({"mode": "tasks", "server": client.url, "model": client.model, "tasks": rows}))
+}
+
+// ------------------------------------------------------------------------- requests
+
+/// Sends each request body of a JSON Lines file as it is (only "model" is added when missing), in
+/// order. Reports what the server reused of each prompt and how long the rest took to prefill,
+/// with muse-server's reasons and snapshots when it sends them.
+pub fn requests(client: &Client, file: &Path) -> Result<Value> {
+    let text = fs::read_to_string(file).with_context(|| format!("--file {}", file.display()))?;
+    let bodies = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(n, l)| serde_json::from_str::<Value>(l).with_context(|| format!("{}:{}", file.display(), n + 1)))
+        .collect::<Result<Vec<_>>>()?;
+    println!("requests · {} · {} bodies from {}", client.url, bodies.len(), file.display());
+    println!("{:>4} {:>8} {:>8} {:>7} {:>9} {:>9}  {}", "#", "prompt", "cached", "reused", "prefill", "wall", "prefix");
+    let t_start = Instant::now();
+    let (mut rows, mut prompt, mut cached, mut prefill) = (vec![], 0usize, 0usize, 0f64);
+    for (i, body) in bodies.iter().enumerate() {
+        let mut body = body.clone();
+        if body.get("model").is_none() {
+            body["model"] = json!(client.model);
+        }
+        let r = match client.post(&body)? {
+            Outcome::Reply(r) => r,
+            Outcome::ContextFull(e) => bail!("request {i}: the context is full: {}", e.chars().take(200).collect::<String>()),
+        };
+        let c = r.cached_tokens.unwrap_or(0);
+        (prompt, cached, prefill) = (prompt + r.prompt_tokens, cached + c, prefill + r.first_token_s());
+        println!(
+            "{:>4} {:>8} {:>8} {:>6.1}% {:>8.1}s {:>8.1}s  {}",
+            i,
+            r.prompt_tokens,
+            c,
+            100.0 * c as f64 / r.prompt_tokens.max(1) as f64,
+            r.first_token_s(),
+            r.wall_s,
+            r.timings["prefix_reason"].as_str().unwrap_or("-")
+        );
+        let t = &r.timings;
+        rows.push(json!({
+            "i": i, "id": body["x_id"], "prompt_tokens": r.prompt_tokens, "cached": r.cached_tokens,
+            "prefilled": r.prefilled(), "first_token_s": r.first_token_s(), "wall_s": r.wall_s,
+            "prefix_reason": t["prefix_reason"], "system_tokens": t["system_tokens"],
+            "snapshot_restored": t["snapshot_restored"], "snapshots_taken": t["snapshots_taken"],
+            "snapshot_bytes": t["snapshot_bytes"],
+        }));
+    }
+    let wall = t_start.elapsed().as_secs_f64();
+    println!(
+        "{cached} of {prompt} prompt tokens reused ({:.1}%) · first tokens {prefill:.0} s in all · wall {wall:.0} s",
+        100.0 * cached as f64 / prompt.max(1) as f64
+    );
+    Ok(json!({"mode": "requests", "server": client.url, "file": file, "requests": rows,
+              "prompt_tokens": prompt, "cached_tokens": cached, "first_token_s": prefill, "wall_s": wall}))
 }

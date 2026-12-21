@@ -200,6 +200,11 @@ is a 400. Any other request is rendered whole, and the cache still reuses its lo
 `timings.prefix_reason` says which case applied: continued, new session, history changed, tools
 changed or effort changed.
 
+Prefix hygiene: a session's prompts all carry the date it started, so its system block stays the
+same past midnight. A fresh prompt's system block (system message, tools, effort) is snapshotted
+where it ends, so later conversations with the same setup start from there, in any session.
+`--snapshots N` sets how many are kept (default 4; 0 turns them off).
+
 Responses carry `usage` (with `cached_tokens`) and llama.cpp-style `timings` (prefill and decode
 milliseconds and rates, KV bytes). Tool calls the model wrote badly come back with an `x_error`
 explaining why.
@@ -210,6 +215,8 @@ Tests:
 - a changed history renders afresh;
 - a changed tool list or effort renders afresh, with the new tools or effort in the system block;
 - user messages are written as the template writes them;
+- a session keeps its date;
+- a new conversation starts from the system block's snapshot, in its own session or another;
 - greedy, top-k and top-p sampling.
 
 ## R7: muse-bench
@@ -225,6 +232,10 @@ The Python engine's agent loop and benchmarks (A12), as a client of any OpenAI-s
   end.
 - **tasks:** five questions about the Python engine's repository, and two bug-fix projects checked by
   pytest.
+- **requests:** recorded request bodies (JSON Lines), sent as they are and in order, reporting how
+  much of each prompt the server reused and how long the rest took. `traces/bfcl_first_prompts.jsonl`
+  holds the first request of each of the 30 BFCL multi-turn conversations from the engine
+  comparison, one session each.
 
 Tested against a scripted HTTP server, so no model is needed:
 - tool calls, the errors the model sees, and what goes back;

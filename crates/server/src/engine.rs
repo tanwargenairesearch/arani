@@ -9,9 +9,11 @@ use chat::{parse_tool_call, tool_result_text, user_text, Chat, Render, NEXT_ASSI
 use muse::{argmax, Cache, DraftCache, Drafter, KvType, Muse, Snapshot, Tap};
 use serde_json::{json, Value};
 
-/// A prompt that shares at least this many tokens with another session's gets a snapshot there.
-const MIN_SNAPSHOT: usize = 256;
-const MAX_SNAPSHOTS: usize = 4;
+/// Defaults: a snapshot point is at least this many tokens in, and this many snapshots are kept
+/// (each holds the sliding-window rings plus the global layers' rows so far, ~155 MB at 4k tokens
+/// on Muse).
+pub const MIN_SNAPSHOT: usize = 256;
+pub const MAX_SNAPSHOTS: usize = 4;
 
 /// The reasoning effort of a request that names none.
 pub const DEFAULT_EFFORT: &str = "high";
@@ -79,6 +81,12 @@ pub struct Engine {
     pub max_context: usize,
     pub kv: KvType,
     pub max_sessions: usize,
+    /// snapshots kept (least recently used goes first; 0: none taken)
+    pub max_snapshots: usize,
+    /// a snapshot point must be at least this many tokens in
+    pub min_snapshot: usize,
+    /// today's date, YYYY-MM-DD, read when a session starts (tests set the clock)
+    pub today: fn() -> String,
     sessions: HashMap<String, Session>,
     /// caches at prefixes that sessions share (the system prompt and tools, say), with last use
     snapshots: Vec<(Snapshot, u64)>,
@@ -96,6 +104,9 @@ struct Session {
     transcript: Vec<u32>,
     /// what `transcript` was rendered with
     setup: Setup,
+    /// "Current date:" in every prompt this session renders, fixed when it starts: a new date
+    /// would change the system block's 30th token and miss every cache and snapshot
+    date: String,
     last_used: u64,
 }
 
@@ -209,6 +220,18 @@ pub fn build_prompt(
     Ok((chat.encode(&text)?, start))
 }
 
+/// The token length of a fresh prompt's system block, if it is a token prefix of `ids`. The
+/// template writes the system message, the tools and the effort as one message, ending in a
+/// special token, so its tokens are the prompt's first ones. Conversations with the same setup
+/// part ways after it: a snapshot there serves the most later prompts.
+pub fn system_len(chat: &Chat, messages: &[Value], setup: &Setup, date: Option<&str>, ids: &[u32]) -> Result<Option<usize>> {
+    let head: Vec<Value> =
+        messages.iter().take(1).filter(|m| matches!(m["role"].as_str(), Some("system" | "developer"))).cloned().collect();
+    let opts = Render { add_generation_prompt: false, reasoning_effort: &setup.effort, current_date: date };
+    let block = chat.encode(&chat.render(&Value::Array(head), setup.tools.as_ref(), &opts)?)?;
+    Ok((!block.is_empty() && ids.starts_with(&block)).then_some(block.len()))
+}
+
 struct Sampler {
     temperature: f32,
     top_p: f32,
@@ -267,6 +290,9 @@ impl Engine {
             max_context,
             kv,
             max_sessions,
+            max_snapshots: MAX_SNAPSHOTS,
+            min_snapshot: MIN_SNAPSHOT,
+            today: chat::today,
             sessions: HashMap::new(),
             snapshots: vec![],
             clock: 0,
@@ -284,7 +310,9 @@ impl Engine {
             let cache = self.muse.new_cache(self.max_context, self.kv);
             let draft = self.drafter.as_ref().map(Drafter::new_cache);
             let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
-            self.sessions.insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], setup, last_used: 0 });
+            let date = (self.today)();
+            self.sessions
+                .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], setup, date, last_used: 0 });
         }
         let s = self.sessions.get_mut(name).unwrap();
         s.last_used = self.clock;
@@ -307,25 +335,40 @@ impl Engine {
         let stop = self.muse.cfg.eos_token_ids.clone();
         self.session(&name);
         let sess = &self.sessions[&name];
-        let (ids, start) = build_prompt(&self.chat, &sess.messages, &sess.transcript, &sess.setup, &messages, &setup, None)?;
+        let date = Some(sess.date.as_str());
+        let (ids, start) = build_prompt(&self.chat, &sess.messages, &sess.transcript, &sess.setup, &messages, &setup, date)?;
         let continued = start == Start::Continued;
+        let system = if continued { None } else { system_len(&self.chat, &messages, &setup, date, &ids)? };
         if ids.len() + 1 >= self.max_context {
             bail!("context_length_exceeded: the prompt has {} tokens; the server holds {}", ids.len(), self.max_context);
         }
         let max_new = max_tokens.min(self.max_context - ids.len() - 1);
-        // Reuse across sessions: start from a snapshot that covers more of the prompt than this
-        // session's cache, or, when the prompt shares a long prefix with another session, prefill
-        // to its end and snapshot there for the next sessions.
-        let own = lcp(&self.sessions[&name].cache.tokens, &ids);
-        let snap = self
+        // Start from this session's cache, or from a snapshot when that keeps more of the prompt.
+        // What a cache keeps is what its rings can rewind to, not its common prefix: a session
+        // whose conversation moved on holds the system block but can't go back to it.
+        let own = self.muse.reusable(&self.sessions[&name].cache, &ids);
+        let (snap, base) = self
             .snapshots
             .iter()
             .enumerate()
-            .filter(|(_, (s, _))| s.tokens.len() > own && s.tokens.len() < ids.len() && ids.starts_with(&s.tokens))
-            .max_by_key(|(_, (s, _))| s.tokens.len())
-            .map(|(i, _)| i);
-        let shared = self.sessions.iter().filter(|(k, _)| **k != name).map(|(_, s)| lcp(&s.cache.tokens, &ids)).max().unwrap_or(0);
-        let snap_at = (snap.is_none() && !continued && shared >= MIN_SNAPSHOT && shared > own).then_some(shared.min(ids.len() - 1));
+            .map(|(i, (s, _))| (i, self.muse.reusable_from(s, &ids)))
+            .filter(|&(_, n)| n > own)
+            .max_by_key(|&(_, n)| n)
+            .map_or((None, own), |(i, n)| (Some(i), n));
+        let snap_len = snap.map(|i| self.snapshots[i].0.tokens.len());
+        // Snapshots for later prompts, past what this one reuses (a snapshot is taken by
+        // prefilling to its point): where it leaves the longest prefix another session or snapshot
+        // holds, and the end of its system block, where conversations with the same setup part.
+        let mut points = vec![];
+        if !continued && self.max_snapshots > 0 {
+            let others = self.sessions.iter().filter(|(k, _)| **k != name).map(|(_, s)| &s.cache.tokens);
+            let shared = others.chain(self.snapshots.iter().map(|(s, _)| &s.tokens)).map(|t| lcp(t, &ids)).max().unwrap_or(0);
+            points.push(shared);
+            points.extend(system);
+            points.retain(|&p| p >= self.min_snapshot && p > base && p < ids.len());
+            points.sort_unstable();
+            points.dedup();
+        }
         let clock = self.clock;
         let muse = &self.muse;
         let drafter = self.drafter.as_ref();
@@ -335,23 +378,25 @@ impl Engine {
             sess.cache.restore(&self.snapshots[i].0)?;
             self.snapshots[i].1 = clock;
         }
-        let mut reused = 0;
-        if let Some(p) = snap_at {
-            reused = muse.prefill(&mut sess.cache, &ids[..p])?.1;
-            if self.snapshots.len() >= MAX_SNAPSHOTS {
-                let oldest = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].1).unwrap();
-                self.snapshots.remove(oldest);
-            }
-            self.snapshots.push((sess.cache.snapshot(), clock));
-        }
-        // the drafter reads the prompt's last window (what its sliding window will see)
+        // Prefill to each snapshot point, then to the end. The drafter reads the prompt's last
+        // window (what its sliding window will see), across the pieces.
         let from = drafter.map_or(0, |d| ids.len().saturating_sub(d.cfg.sliding_window));
-        let mut tap = drafter.zip(sess.draft.as_mut()).map(|(d, dc)| d.context(dc, from));
-        let (mut logits, r) = muse.prefill_tap(&mut sess.cache, &ids, tap.as_mut().map(|t| t as &mut dyn Tap))?;
-        drop(tap);
-        if snap_at.is_none() {
-            reused = r;
+        let (mut logits, mut reused) = (vec![], None);
+        for p in points.iter().copied().chain([ids.len()]) {
+            let mut tap = drafter.zip(sess.draft.as_mut()).map(|(d, dc)| d.context(dc, from));
+            let (l, r) = muse.prefill_tap(&mut sess.cache, &ids[..p], tap.as_mut().map(|t| t as &mut dyn Tap))?;
+            drop(tap);
+            logits = l;
+            reused.get_or_insert(r);
+            if p < ids.len() {
+                if self.snapshots.len() >= self.max_snapshots {
+                    let oldest = (0..self.snapshots.len()).min_by_key(|&i| self.snapshots[i].1).unwrap();
+                    self.snapshots.remove(oldest);
+                }
+                self.snapshots.push((sess.cache.snapshot(), clock));
+            }
         }
+        let reused = reused.unwrap_or(0);
         let prefill_s = t0.elapsed().as_secs_f64();
         let t0 = Instant::now();
         let mut stats = None;
@@ -434,6 +479,10 @@ impl Engine {
                 "continued_transcript": continued,
                 // continued | new session | history changed | tools changed | effort changed
                 "prefix_reason": start.name(),
+                "system_tokens": system,
+                "snapshot_restored": snap_len,
+                "snapshots_taken": points,
+                "snapshot_bytes": self.snapshots.iter().map(|(s, _)| s.bytes()).sum::<usize>(),
                 "kv_bytes": kv_bytes,
                 // speculative decoding (llama.cpp's names, plus steps and drafting time)
                 "draft_n": drafted,
@@ -613,5 +662,188 @@ mod tests {
         assert!((0..500).all(|_| matches!(top2.sample(&logits), 1 | 2)));
         let mut nucleus = Sampler { temperature: 1.0, top_p: 0.5, top_k: 4, state: 7 };
         assert!((0..500).all(|_| nucleus.sample(&logits) == 1));
+    }
+
+    #[test]
+    fn the_system_block_is_where_conversations_part() {
+        let Some(c) = chat() else { return };
+        for sys in [Some("Be brief."), None] {
+            for tools in [Some(tools()), None] {
+                let su = Setup { tools, effort: "low".into() };
+                let ask = |q: &str| {
+                    let mut m: Vec<Value> = sys.map(|t| json!({"role": "system", "content": t})).into_iter().collect();
+                    m.push(json!({"role": "user", "content": q}));
+                    m
+                };
+                let (a, b) = (ask("go"), ask("stop there"));
+                let (ia, ib) = (c.encode(&render_with(&c, &a, &su, true)).unwrap(), c.encode(&render_with(&c, &b, &su, true)).unwrap());
+                let n = system_len(&c, &a, &su, DATE, &ia).unwrap().expect("the system block is a token prefix");
+                assert_eq!(system_len(&c, &b, &su, DATE, &ib).unwrap(), Some(n));
+                // the two conversations share the block and the next message's header, no more
+                let shared = lcp(&ia, &ib);
+                assert!(shared >= n && shared <= n + 4, "{shared} shared, block {n}");
+                // another effort or date writes another block
+                let high = Setup { effort: "high".into(), ..su.clone() };
+                assert_eq!(system_len(&c, &a, &high, DATE, &ia).unwrap(), None);
+                assert_eq!(system_len(&c, &a, &su, Some("2027-01-01"), &ia).unwrap(), None);
+            }
+        }
+    }
+
+    // ------------------------------------------------- the engine, on the tiny model (GPU)
+
+    /// GPT-2's printable stand-ins for the 256 bytes, which a ByteLevel tokenizer's vocabulary uses.
+    fn byte_chars() -> Vec<char> {
+        let mut bs: Vec<u32> = (0x21..=0x7E).chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
+        let mut cs = bs.clone();
+        let mut extra = 0;
+        for b in 0..256u32 {
+            if !bs.contains(&b) {
+                bs.push(b);
+                cs.push(256 + extra);
+                extra += 1;
+            }
+        }
+        let mut out = vec!['\0'; 256];
+        for (b, c) in bs.iter().zip(&cs) {
+            out[*b as usize] = char::from_u32(*c).unwrap();
+        }
+        out
+    }
+
+    /// A chat format for the tiny model (vocab 512): one token per byte, the special tokens after
+    /// them, filler tokens to 512; and a template written like Muse's (one system block with the
+    /// date, the system message, the tools and the effort; then the messages).
+    fn tiny_chat() -> Chat {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("muse-server-tiny-chat-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vocab: serde_json::Map<String, Value> = byte_chars().iter().enumerate().map(|(i, c)| (c.to_string(), json!(i))).collect();
+        let special = ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eot|>", "<|eom|>"].map(String::from);
+        let names: Vec<String> = special.into_iter().chain((261..512).map(|i| format!("<|x{i}|>"))).collect();
+        let added: Vec<Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, t)| json!({"id": 256 + i, "content": t, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}))
+            .collect();
+        let byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
+        let tok = json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": added, "normalizer": null,
+            "pre_tokenizer": byte_level, "post_processor": null, "decoder": byte_level,
+            "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                      "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                      "vocab": vocab, "merges": []},
+        });
+        std::fs::write(dir.join("tokenizer.json"), tok.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), json!({"bos_token": "<|begin_of_text|>"}).to_string()).unwrap();
+        std::fs::write(dir.join("chat_template.jinja"), TINY_TEMPLATE).unwrap();
+        let c = Chat::from_dir(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        c
+    }
+
+    const TINY_TEMPLATE: &str = r#"{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = messages[0]['content'] -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{{- '<|start|>system<|message|>A tiny model.\nCurrent date: ' ~ current_date ~ '.' -}}
+{%- if ns.instructions -%}{{- '\n\n' ~ ns.instructions -}}{%- endif -%}
+{%- if tools -%}
+    {{- '\n\nTools:' -}}
+    {%- for t in tools -%}{{- '\n' ~ (t | tojson) -}}{%- endfor -%}
+{%- endif -%}
+{{- '\n\nReasoning strength: ' ~ reasoning_effort ~ '.<|eot|>' -}}
+{%- for m in ns.rest -%}
+    {%- if m['role'] == 'assistant' -%}
+        {%- for tc in (m.get('tool_calls') or []) -%}
+            {{- '<|start|>assistant to=' ~ tc['function']['name'] ~ '<|message|>' ~ (tc['function']['arguments'] | tojson) ~ '<|eom|>' -}}
+        {%- endfor -%}
+        {%- if m.get('content') -%}{{- '<|start|>assistant to=user<|message|>' ~ m['content'] ~ '<|eot|>' -}}{%- endif -%}
+    {%- else -%}
+        {{- '<|start|>' ~ m['role'] ~ '<|message|>' ~ m['content'] ~ '<|eot|>' -}}
+    {%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}"#;
+
+    /// The tiny model with rings of 8 + 4 slots, so a conversation soon moves past what its cache
+    /// can rewind to, and a date far from the real one.
+    fn tiny() -> Engine {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny_int4");
+        let mut muse = Muse::load(std::sync::Arc::new(mtl::Gpu::new().unwrap()), &dir).unwrap();
+        muse.chunk = 4;
+        let mut e = Engine::new(muse, tiny_chat(), 512, KvType::F32, 2);
+        e.min_snapshot = 16;
+        e.today = || "2031-01-01".into();
+        e
+    }
+
+    fn ask(session: &str, messages: &[Value]) -> Value {
+        let tools = json!([{"type": "function", "function": {"name": "read_file", "description": "Read a file.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]);
+        json!({"session": session, "messages": messages, "tools": tools, "reasoning_effort": "low",
+               "max_tokens": 2, "temperature": 0})
+    }
+
+    fn timing(r: &Value, k: &str) -> Value {
+        r["timings"][k].clone()
+    }
+
+    #[test]
+    fn a_session_keeps_its_date() {
+        let mut e = tiny();
+        let sys = json!({"role": "system", "content": "Be brief."});
+        e.complete(&ask("s", &[sys.clone(), json!({"role": "user", "content": "hi"})])).unwrap();
+        e.today = || "2031-01-02".into();
+        // a fresh render in the same session (another conversation), and a new session
+        e.complete(&ask("s", &[sys.clone(), json!({"role": "user", "content": "hello"})])).unwrap();
+        e.complete(&ask("t", &[sys, json!({"role": "user", "content": "hey"})])).unwrap();
+        let date = |s: &str| {
+            let text = e.chat.decode(&e.sessions[s].transcript).unwrap();
+            text.split("Current date: ").nth(1).unwrap()[..10].to_string()
+        };
+        assert_eq!((date("s"), date("t")), ("2031-01-01".to_string(), "2031-01-02".to_string()));
+    }
+
+    #[test]
+    fn a_new_conversation_starts_from_the_system_block() {
+        let mut e = tiny();
+        let sys = json!({"role": "system", "content": "You read files and answer questions about them."});
+        let q1 = vec![sys.clone(), json!({"role": "user", "content": "What is in a.py?"})];
+        let r = e.complete(&ask("a", &q1)).unwrap();
+        assert_eq!(timing(&r, "prefix_reason"), "new session");
+        let block = timing(&r, "system_tokens").as_u64().unwrap() as usize;
+        assert!(block >= e.min_snapshot);
+        assert_eq!(timing(&r, "snapshots_taken"), json!([block]));
+        // the conversation goes on, well past what the rings hold
+        let more = json!({"role": "user", "content": "And in b.py, c.py and d.py? Quote each of them in full, please."});
+        let m = [q1.clone(), vec![r["choices"][0]["message"].clone(), more]].concat();
+        let r = e.complete(&ask("a", &m)).unwrap();
+        assert_eq!(timing(&r, "prefix_reason"), "continued");
+        // a new conversation with the same setup, in the same session: its cache holds the system
+        // block but can't rewind to it; the snapshot can
+        let q2 = vec![sys.clone(), json!({"role": "user", "content": "Is there a test for lru.py?"})];
+        let r = e.complete(&ask("a", &q2)).unwrap();
+        assert_eq!(timing(&r, "prefix_reason"), "history changed");
+        assert_eq!(timing(&r, "snapshot_restored"), json!(block));
+        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(block));
+        // and in a new session
+        let q3 = vec![sys, json!({"role": "user", "content": "Which file is longest?"})];
+        let r = e.complete(&ask("b", &q3)).unwrap();
+        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(block));
+        assert!(timing(&r, "snapshot_bytes").as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn no_snapshots_when_turned_off() {
+        let mut e = tiny();
+        e.max_snapshots = 0;
+        let q = |t: &str| vec![json!({"role": "system", "content": "You read files and answer questions about them."}), json!({"role": "user", "content": t})];
+        e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
+        let r = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
+        assert_eq!(timing(&r, "snapshots_taken"), json!([]));
+        assert_eq!(r["usage"]["prompt_tokens_details"]["cached_tokens"], json!(0));
     }
 }
