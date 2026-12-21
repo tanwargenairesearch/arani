@@ -1,6 +1,7 @@
 //! The agent's tools, confined to one directory: list_files, read_file, grep, and optionally
 //! edit_file and run_tests. The same tools, outputs and limits as the Python engine's Workspace, so
-//! the two harnesses give a model the same task.
+//! the two harnesses give a model the same task, except read_file's cap: 16,000 characters (~4k
+//! tokens) here against Python's 60,000, so one read can't append ~15k tokens to the context.
 //!
 //! Paths that resolve outside the root, symlinks included, are refused. This is not an OS sandbox:
 //! run_tests runs the workspace's code (which the model may have edited) as this user, so point it
@@ -16,12 +17,14 @@ use serde_json::{json, Value};
 
 const SKIP: [&str; 5] = [".git", "__pycache__", ".pytest_cache", ".venv", "node_modules"];
 const BIG: u64 = 2_000_000;
+/// read_file's default cap, in characters; the model reads on with start_line
+pub const READ_CAP: usize = 16_000;
 
 pub struct Workspace {
     pub root: PathBuf,
     pub edits: bool,
     pub tests: bool,
-    /// read_file cuts its output at this many characters
+    /// read_file cuts its output at this many characters (default READ_CAP)
     pub max_chars: usize,
     pub test_timeout: Duration,
     pub python: String,
@@ -53,7 +56,7 @@ impl Workspace {
             root: root.canonicalize()?,
             edits: false,
             tests: false,
-            max_chars: 60_000,
+            max_chars: READ_CAP,
             test_timeout: Duration::from_secs(180),
             python: find_python(),
         })
@@ -266,6 +269,14 @@ impl Workspace {
             let row = format!("{i}: {}", lines[(i - 1) as usize]);
             let len = row.chars().count();
             if size + len > self.max_chars {
+                if out.is_empty() {
+                    // one line longer than the cap: show its start, so that start_line moves on
+                    out.push(format!("{} [... line {i} cut at {} of {len} characters]", row.chars().take(self.max_chars).collect::<String>(), self.max_chars));
+                    if i < end {
+                        out.push(format!("[... cut at line {i} of {n}; read on with start_line={}]", i + 1));
+                    }
+                    break;
+                }
                 out.push(format!("[... cut at line {} of {n}; read on with start_line={i}]", i - 1));
                 break;
             }

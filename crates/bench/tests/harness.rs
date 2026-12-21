@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use bench::agent::Agent;
 use bench::client::Client;
 use bench::modes::{requests, scratch_dir};
-use bench::workspace::Workspace;
+use bench::workspace::{Workspace, READ_CAP};
 use serde_json::{json, Value};
 
 fn workspace() -> (PathBuf, Workspace) {
@@ -235,5 +235,28 @@ fn recorded_requests_go_as_they_are() {
     let rows = out["requests"].as_array().unwrap();
     assert_eq!(rows[0]["prefix_reason"], "new session");
     assert_eq!((rows[1]["id"].as_str(), rows[1]["prefilled"].as_u64(), rows[1]["snapshot_restored"].as_u64()), (Some("case_2"), Some(300), Some(900)));
+    fs::remove_dir_all(d).unwrap();
+}
+
+#[test]
+fn read_file_cuts_long_files_and_lines() {
+    let (d, mut ws) = workspace();
+    assert_eq!(ws.max_chars, READ_CAP);
+    assert_eq!(READ_CAP, 16_000);
+    // 1,000 lines of 40 characters: cut near 16,000, with where to read on
+    let body: String = (0..1000).map(|i| format!("{i:<39}\n")).collect();
+    fs::write(ws.root.join("long.py"), &body).unwrap();
+    let out = ws.read_file("long.py", 1, None).unwrap();
+    let last = out.lines().last().unwrap();
+    assert!(out.chars().count() <= READ_CAP + 100, "{} characters", out.chars().count());
+    let next: i64 = last.rsplit('=').next().unwrap().trim_end_matches(']').parse().unwrap();
+    assert!(last.starts_with("[... cut at line ") && (350..=400).contains(&next), "{last}");
+    assert!(ws.read_file("long.py", next, None).unwrap().starts_with(&format!("{next}: ")));
+    // a line longer than the cap: its start, and the next line to read
+    ws.max_chars = 50;
+    fs::write(ws.root.join("min.js"), format!("{}\nok\n", "x".repeat(200))).unwrap();
+    let out = ws.read_file("min.js", 1, None).unwrap();
+    assert_eq!(out, format!("1: {} [... line 1 cut at 50 of 203 characters]\n[... cut at line 1 of 2; read on with start_line=2]", "x".repeat(47)));
+    assert_eq!(ws.read_file("min.js", 2, None).unwrap(), "2: ok");
     fs::remove_dir_all(d).unwrap();
 }

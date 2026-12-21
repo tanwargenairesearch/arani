@@ -223,8 +223,11 @@ Tests:
 
 The Python engine's agent loop and benchmarks (A12), as a client of any OpenAI-style server:
 - **tools:** `list_files`, `read_file`, `grep`, `edit_file`, `run_tests`, with the same outputs and
-  limits as Python's `Workspace`. Paths are confined to the workspace, symlinks included. Arguments
-  are checked against the schemas. pytest runs with a timeout.
+  limits as Python's `Workspace`, except `read_file`'s cap: 16,000 characters (about 4k tokens)
+  against Python's 60,000, so one read can't add ~15k tokens to the context. A cut says which
+  `start_line` reads on, and a line longer than the cap shows its start. Paths are confined to the
+  workspace, symlinks included. Arguments are checked against the schemas. pytest runs with a
+  timeout.
 - **the loop:** replies go back exactly as the server sent them; bad calls are reported to the model
   as errors. It stops on an answer, max steps, max tokens or a full context.
 - **replay:** reads the repository file by file to a target context, measuring the first token and
