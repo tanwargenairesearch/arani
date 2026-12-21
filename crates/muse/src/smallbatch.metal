@@ -7,7 +7,8 @@
 // W in MLX's form (w = q * scale + bias, float32 scale and bias per group of GS). x [M, K] and
 // y [M, N] float32; M <= 8 * MT. Rows past M reuse row M-1: column m of C depends only on column
 // m of x, and padding columns are never written (FULL: M is a multiple of 8, no padding).
-// N must be a multiple of 8 * TN. Grid: ceil(N / (8 * TN * NSG)) threadgroups of NSG * 32 threads.
+// N must be a multiple of 8 * TN. Grid: ceil(N / (8 * TN * NSG)) threadgroups of NSG * 32 threads
+// (sbmm_kperm4: of the summed N).
 //
 // Defines: MT (8-row tiles of x), FULL, NSG, TN (8-row tiles of W per SIMD group), GS.
 
@@ -65,15 +66,12 @@ kernel void sbmm(device const float* x [[buffer(0)]], device const uint* w [[buf
 // The same with K permuted inside 32-value chunks: MMA step j of chunk c uses k = c + 4 kk + j for
 // fragment index kk, in both W and x. A lane then reads one weight word per chunk (nibbles j and
 // 4+j over the 4 steps), one float4 of x per row, and one scale and bias. For 5-8 rows.
-kernel void sbmm_kperm(device const float* x [[buffer(0)]], device const uint* w [[buffer(1)]],
-                       device const float* scales [[buffer(2)]], device const float* biases [[buffer(3)]],
-                       device float* y [[buffer(4)]], constant uint& K [[buffer(5)]], constant uint& N [[buffer(6)]],
-                       constant uint& M [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+// One SIMD group's TN * 8 rows of W from nbase. Inlined into sbmm_kperm and sbmm_kperm4, so one
+// matrix computes the same values the same way in either.
+inline void kperm_rows(device const float* x, device const uint* w, device const float* scales,
+                       device const float* biases, device float* y, uint K, uint N, uint M, uint nbase, uint lane) {
     LANE_LAYOUT
     uint KW = K / 8, NG = K / GS;
-    uint nbase = (tg * NSG + sg) * TN * 8;
-    if (nbase >= N) return;
     simdgroup_float8x8 C[TN][MT];
     for (int t = 0; t < TN; t++) for (int a = 0; a < MT; a++) C[t][a] = simdgroup_float8x8(0.0f);
     ulong xo0[MT], xo1[MT];
@@ -112,4 +110,40 @@ kernel void sbmm_kperm(device const float* x [[buffer(0)]], device const uint* w
         }
     }
     STORE
+}
+
+kernel void sbmm_kperm(device const float* x [[buffer(0)]], device const uint* w [[buffer(1)]],
+                       device const float* scales [[buffer(2)]], device const float* biases [[buffer(3)]],
+                       device float* y [[buffer(4)]], constant uint& K [[buffer(5)]], constant uint& N [[buffer(6)]],
+                       constant uint& M [[buffer(7)]], uint tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    uint nbase = (tg * NSG + sg) * TN * 8;
+    if (nbase >= N) return;
+    kperm_rows(x, w, scales, biases, y, K, N, M, nbase, lane);
+}
+
+// Up to four matrices of the same x in one dispatch (an attention layer's q, k, v and gate; an
+// MLP's gate and up): their rows end to end, Ns.x + Ns.y + Ns.z + Ns.w of them (0 for a missing
+// one), each a multiple of 8 * TN so that a SIMD group's rows lie in one matrix. k and v alone are
+// 8 threadgroups each for 20 GPU cores; together with q and gate the grid is full.
+kernel void sbmm_kperm4(device const float* x [[buffer(0)]],
+                        device const uint* w0 [[buffer(1)]], device const float* s0 [[buffer(2)]],
+                        device const float* b0 [[buffer(3)]], device float* y0 [[buffer(4)]],
+                        device const uint* w1 [[buffer(5)]], device const float* s1 [[buffer(6)]],
+                        device const float* b1 [[buffer(7)]], device float* y1 [[buffer(8)]],
+                        device const uint* w2 [[buffer(9)]], device const float* s2 [[buffer(10)]],
+                        device const float* b2 [[buffer(11)]], device float* y2 [[buffer(12)]],
+                        device const uint* w3 [[buffer(13)]], device const float* s3 [[buffer(14)]],
+                        device const float* b3 [[buffer(15)]], device float* y3 [[buffer(16)]],
+                        constant uint& K [[buffer(17)]], constant uint4& Ns [[buffer(18)]], constant uint& M [[buffer(19)]],
+                        uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint n = (tg * NSG + sg) * TN * 8;
+    if (n < Ns.x) { kperm_rows(x, w0, s0, b0, y0, K, Ns.x, M, n, lane); return; }
+    n -= Ns.x;
+    if (n < Ns.y) { kperm_rows(x, w1, s1, b1, y1, K, Ns.y, M, n, lane); return; }
+    n -= Ns.y;
+    if (n < Ns.z) { kperm_rows(x, w2, s2, b2, y2, K, Ns.z, M, n, lane); return; }
+    n -= Ns.z;
+    if (n < Ns.w) kperm_rows(x, w3, s3, b3, y3, K, Ns.w, M, n, lane);
 }

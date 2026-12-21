@@ -352,6 +352,10 @@ pub struct Muse {
     pub use_qmm: bool,
     /// with Matmul::Mlx: the precision of prefill matmuls (default F32)
     pub prefill: Prefill,
+    /// with Matmul::Mlx: run the matrices that read the same input (q, k, v and gate; the MLP's
+    /// gate and up; the drafter's q, k and v) as one dispatch where the small-batch kernel takes
+    /// them (5-8 rows: a speculative verify, a drafter block). Default true; the same values.
+    pub fuse_qkvg: bool,
     /// the 16-bit prefill matmuls' input and output, grown as needed
     scratch16: std::sync::Mutex<(Buffer<u16>, Buffer<u16>)>,
     /// GPU seconds of all forwards so far (f64 bits), to tell GPU time from CPU overhead
@@ -447,6 +451,7 @@ impl Muse {
             matmul: Matmul::Mlx,
             use_qmm: true,
             prefill: Prefill::F32,
+            fuse_qkvg: true,
             scratch16: std::sync::Mutex::new((gpu.zeros(0), gpu.zeros(0))),
             gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             profile: None,
@@ -582,6 +587,26 @@ impl Muse {
         }
     }
 
+    /// `qmv` for several matrices of the same x: one dispatch where the small-batch kernel takes
+    /// them all (fuse_qkvg), otherwise one each. The same values either way.
+    pub(crate) fn qmv_many(&self, b: &mut Batch, ws: &[(&Q4, mtl::Arg)], x: mtl::Arg, t: usize) {
+        let k = ws[0].0.k;
+        let ns: Vec<usize> = ws.iter().map(|(w, _)| w.n).collect();
+        if self.fuse_qkvg
+            && self.matmul == Matmul::Mlx
+            && ws.iter().all(|(w, _)| w.k == k)
+            && crate::smallbatch::SmallBatch::supports_many(&ns, k, t)
+        {
+            let mats: Vec<_> =
+                ws.iter().map(|(w, y)| (w.codes.arg(), w.mlx_scales.arg(), w.mlx_biases.arg(), y.clone(), w.n)).collect();
+            self.kn.small.encode_many(b, &mats, x, k, t);
+        } else {
+            for (w, y) in ws {
+                self.qmv(b, w, x.clone(), y.clone(), t);
+            }
+        }
+    }
+
     pub(crate) fn qmv(&self, b: &mut Batch, w: &Q4, x: mtl::Arg, y: mtl::Arg, t: usize) {
         if self.matmul == Matmul::Mlx {
             let (codes, s, bias) = (w.codes.arg(), w.mlx_scales.arg(), w.mlx_biases.arg());
@@ -699,10 +724,7 @@ impl Muse {
         for (i, l) in self.layers.iter().enumerate() {
             self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.input_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
             self.cut(&mut b, "norms")?;
-            self.qmv(&mut b, &l.q, s.h.arg(), s.q.arg(), t);
-            self.qmv(&mut b, &l.k, s.h.arg(), s.k.arg(), t);
-            self.qmv(&mut b, &l.v, s.h.arg(), s.v.arg(), t);
-            self.qmv(&mut b, &l.gate, s.h.arg(), s.g.arg(), t);
+            self.qmv_many(&mut b, &[(&l.q, s.q.arg()), (&l.k, s.k.arg()), (&l.v, s.v.arg()), (&l.gate, s.g.arg())], s.h.arg(), t);
             self.cut(&mut b, "matmul q k v gate")?;
             for (buf, heads, mult) in [(&s.q, c.num_heads, c.qk_scale), (&s.k, c.num_kv_heads, 1.0)] {
                 b.groups(
@@ -733,8 +755,7 @@ impl Muse {
             self.norm(&mut b, &kn.norm_centered_add, s.a.arg(), l.post_attn_norm.arg(), s.x.arg(), hid, c.post_norm_eps, t);
             self.norm(&mut b, &kn.norm_centered, s.x.arg(), l.pre_ff_norm.arg(), s.h.arg(), hid, c.rms_norm_eps, t);
             self.cut(&mut b, "norms")?;
-            self.qmv(&mut b, &l.mlp_gate, s.h.arg(), s.m1.arg(), t);
-            self.qmv(&mut b, &l.up, s.h.arg(), s.m2.arg(), t);
+            self.qmv_many(&mut b, &[(&l.mlp_gate, s.m1.arg()), (&l.up, s.m2.arg())], s.h.arg(), t);
             self.cut(&mut b, "matmul mlp gate up")?;
             b.threads(&kn.swiglu, &[s.m1.arg(), s.m2.arg(), Arg::u32((t * inter) as u32)], [t * inter, 1, 1], [256, 1, 1]);
             self.cut(&mut b, "elementwise")?;

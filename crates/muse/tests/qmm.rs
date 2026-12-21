@@ -136,3 +136,49 @@ fn small_batch_kernels_match_the_cpu() {
         }
     }
 }
+
+/// Several matrices of the same input in one dispatch: every output bit-identical to one
+/// dispatch per matrix (both read the same rows the same way), for 1-4 matrices and 5-8 rows,
+/// including matrices of different row counts (q 4096, k and v 256, gate 4096 in Muse).
+#[test]
+fn several_matrices_in_one_dispatch_match_one_dispatch_each_bit_for_bit() {
+    let gpu = Gpu::new().unwrap();
+    let sb = SmallBatch::new(&gpu, 256).unwrap();
+    let mut r = Rng(29);
+    let k = 512;
+    let groups = k / 256;
+    let mut mats = vec![];
+    for n in [128usize, 32, 64, 96] {
+        let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+        let scales: Vec<f16> = (0..n * groups).map(|_| f16::from_f32(0.02 + 0.03 * r.f().abs())).collect();
+        let offsets: Vec<f16> = (0..n * groups).map(|_| f16::from_f32(-8.0 + r.f())).collect();
+        let (ms, mb) = scales_and_biases(&scales, &offsets);
+        mats.push((gpu.buffer(&codes), gpu.buffer(&ms), gpu.buffer(&mb), n));
+    }
+    for count in 1..=4 {
+        for t in 5..=8 {
+            let x: Vec<f32> = (0..t * k).map(|_| r.f()).collect();
+            let xb = gpu.buffer(&x);
+            let one: Vec<_> = mats[..count].iter().map(|m| gpu.zeros::<f32>(t * m.3)).collect();
+            let many: Vec<_> = mats[..count].iter().map(|m| gpu.zeros::<f32>(t * m.3)).collect();
+            let mut b = gpu.batch();
+            for (m, y) in mats.iter().zip(&one) {
+                sb.encode(&mut b, m.0.arg(), m.1.arg(), m.2.arg(), xb.arg(), y.arg(), m.3, k, t);
+            }
+            let args: Vec<_> = mats.iter().zip(&many).map(|(m, y)| (m.0.arg(), m.1.arg(), m.2.arg(), y.arg(), m.3)).collect();
+            assert!(SmallBatch::supports_many(&mats[..count].iter().map(|m| m.3).collect::<Vec<_>>(), k, t));
+            sb.encode_many(&mut b, &args, xb.arg(), k, t);
+            b.run().unwrap();
+            for (i, (a, c)) in one.iter().zip(&many).enumerate() {
+                let (a, c) = (a.to_vec(), c.to_vec());
+                assert!(a.iter().any(|v| *v != 0.0));
+                assert!(a.iter().zip(&c).all(|(p, q)| p.to_bits() == q.to_bits()), "{count} matrices, {t} rows: matrix {i} differs");
+            }
+        }
+    }
+    // what it does not take: 1-4 rows, 9+ rows, a matrix whose rows are not a multiple of 32
+    assert!(!SmallBatch::supports_many(&[128], k, 4));
+    assert!(!SmallBatch::supports_many(&[128], k, 9));
+    assert!(!SmallBatch::supports_many(&[128, 40], k, 8));
+    assert!(!SmallBatch::supports_many(&[32, 32, 32, 32, 32], k, 8));
+}

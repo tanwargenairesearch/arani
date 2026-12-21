@@ -1,6 +1,9 @@
 //! Where a prefill chunk's GPU time goes, by kind of kernel (Muse::profile), on real Muse with a
 //! bf16 KV cache, at several context lengths (faked, as in examples/speed.rs).
 //!
+//! Also the unprofiled forward's wall time (median of 10, cache rewound in between).
+//! MUSE_FUSE_QKVG=0 runs the matrices that share an input one dispatch each (Muse::fuse_qkvg).
+//!
 //!     cargo run --release -p muse --example profile -- $MUSE_DIR [contexts, default 0,16384,131072] [chunk tokens, default 512] [f32|f16]
 
 use std::path::PathBuf;
@@ -14,12 +17,15 @@ fn main() -> anyhow::Result<()> {
     let contexts: Vec<usize> =
         args.next().map(|s| s.split(',').map(|x| x.parse().unwrap()).collect()).unwrap_or(vec![0, 16384, 131072]);
     let t: usize = args.next().map(|s| s.parse().unwrap()).unwrap_or(512);
+    let t_load = std::time::Instant::now();
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
+    println!("loaded in {:.2} s", t_load.elapsed().as_secs_f64());
     m.prefill = match args.next().as_deref() {
         Some("f16") => muse::Prefill::F16,
         _ => muse::Prefill::F32,
     };
-    println!("prefill matmuls: {:?}", m.prefill);
+    m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
+    println!("prefill matmuls: {:?}, fuse_qkvg {}", m.prefill, m.fuse_qkvg);
     let c = m.cfg.clone();
     let ids: Vec<u32> = (0..t as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
     let (hid, inter, hd, kv) = (c.hidden_size, c.intermediate_size, c.num_heads * c.head_dim, c.num_kv_heads * c.head_dim);
@@ -41,6 +47,17 @@ fn main() -> anyhow::Result<()> {
         m.profile = None;
         m.forward(&ids, &mut cache, false)?; // warm up, unprofiled
         cache.tokens.truncate(ctx);
+        let mut wall: Vec<f64> = (0..10)
+            .map(|_| {
+                let t0 = std::time::Instant::now();
+                m.forward(&ids, &mut cache, false).map(|_| {
+                    cache.tokens.truncate(ctx);
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        wall.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("\n{t} tokens after {ctx}: unprofiled forward {:.2} ms median of 10 (min {:.2})", wall[5], wall[0]);
         m.profile = Some(Mutex::new(vec![]));
         m.forward(&ids, &mut cache, false)?;
         let p = m.profile.take().unwrap().into_inner().unwrap();

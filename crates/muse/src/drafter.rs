@@ -321,9 +321,8 @@ impl Tap for Context<'_> {
         muse.qmv(b, &d.fc, d.capture.arg(), ctx.arg(), t);
         d.norm(b, ctx.arg(), &d.hidden_norm, h.arg(), t);
         for (i, l) in d.layers.iter().enumerate() {
-            muse.qmv(b, &l.k, h.arg(), k.arg(), t);
+            muse.qmv_many(b, &[(&l.k, k.arg()), (&l.v, v.arg())], h.arg(), t);
             d.qk_norm_rope(b, &k, c.num_kv_heads, &l.k_norm, pos0, t);
-            muse.qmv(b, &l.v, h.arg(), v.arg(), t);
             b.threads(
                 &d.kn.kv_store,
                 &[k.arg(), v.arg(), self.cache.k[i].arg(), self.cache.v[i].arg(), Arg::u32((t * row) as u32),
@@ -572,9 +571,7 @@ impl Drafter {
             self.norm(&mut b, x.arg(), &l.input_norm, h.arg(), t);
             self.dmv(&mut b, &l.attn_proj, h.arg(), delta.arg(), t);
             self.conv(&mut b, h.arg(), delta, &l.attn_base, hc.arg(), 0, false, t);
-            muse.qmv(&mut b, &l.q, hc.arg(), q.arg(), t);
-            muse.qmv(&mut b, &l.k, hc.arg(), kb.arg(), t);
-            muse.qmv(&mut b, &l.v, hc.arg(), vb.arg(), t);
+            muse.qmv_many(&mut b, &[(&l.q, q.arg()), (&l.k, kb.arg()), (&l.v, vb.arg())], hc.arg(), t);
             self.qk_norm_rope(&mut b, q, c.num_heads, &l.q_norm, pos, t);
             self.qk_norm_rope(&mut b, kb, c.num_kv_heads, &l.k_norm, pos, t);
             b.groups(
@@ -591,8 +588,7 @@ impl Drafter {
             self.norm(&mut b, x.arg(), &l.post_attn_norm, h.arg(), t);
             self.dmv(&mut b, &l.mlp_proj, h.arg(), delta.arg(), t);
             self.conv(&mut b, h.arg(), delta, &l.mlp_base, hc.arg(), 0, false, t);
-            muse.qmv(&mut b, &l.gate, hc.arg(), m1.arg(), t);
-            muse.qmv(&mut b, &l.up, hc.arg(), m2.arg(), t);
+            muse.qmv_many(&mut b, &[(&l.gate, m1.arg()), (&l.up, m2.arg())], hc.arg(), t);
             b.threads(&self.kn.swiglu, &[m1.arg(), m2.arg(), Arg::u32((t * inter) as u32)], [t * inter, 1, 1], [256, 1, 1]);
             muse.qmv(&mut b, &l.down, m1.arg(), a.arg(), t);
             self.conv(&mut b, a.arg(), delta, &l.mlp_base, x.arg(), 1, true, t);

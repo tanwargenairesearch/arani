@@ -243,3 +243,24 @@ fn a_deep_rewind_goes_back_to_the_checkpoint() {
     }
     assert_eq!(m.prefill(&mut cache, &early).unwrap().1, 0);
 }
+
+#[test]
+fn one_dispatch_for_q_k_v_gate_gives_the_same_bits() {
+    // forwards of 5-8 rows (a speculative verify) run q|k|v|gate and gate|up as one dispatch each
+    // unless fuse_qkvg is off: every logit must be bit-identical, from a prompt already cached
+    let (prompt, _, _) = reference();
+    let mut fused = model();
+    let mut plain = model();
+    fused.fuse_qkvg = true;
+    plain.fuse_qkvg = false;
+    for rows in 5..=8 {
+        let (head, tail) = prompt.split_at(prompt.len() - rows);
+        let run = |m: &Muse| {
+            let mut cache = m.new_cache(64, KvType::F32);
+            m.forward(head, &mut cache, false).unwrap();
+            m.forward(tail, &mut cache, true).unwrap()
+        };
+        let (a, b) = (run(&fused), run(&plain));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "{rows} rows differ");
+    }
+}
