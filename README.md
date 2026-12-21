@@ -225,7 +225,9 @@ Sessions keep a conversation's KV cache and exact token transcript. A request th
 `session` is routed: to the session whose conversation it continues; else to one whose cache holds
 its prompt well past the system block; else to a new session, in place of the least recently used.
 `--sessions N` sets how many (default 2). `timings.route` says which, and `timings.evicted` which
-session gave way.
+session gave way. A new session takes the evicted one's caches, emptied (`truncate(0)`), instead
+of allocating new ones: at `--max-context 139264` a new cache's 2 GB (13 global layers × 139,264
+positions × 1 KiB, plus the rings) are zeroed on the CPU.
 
 When a request sends back the session's messages and our last reply, followed by tool results, user
 messages or system notices, only those are tokenized and appended. The model's own tokens are never
@@ -273,15 +275,22 @@ llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time
 `tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
 `render_ms` is the CPU time from taking a request to starting its prefill: routing (and opening a
 session, if the request needs a new one), rendering and tokenizing the prompt, comparing it with
-the transcript, planning reuse. A request that opens a session spends about 95 ms there, nearly all
-of it allocating and zeroing the new session's cache and freeing the evicted one's (`sample`
-profile, 158-token prompts).
+the transcript, planning reuse. A `sample` profile put nearly all of it in allocating and zeroing
+a new session's cache and freeing the evicted one's. Measured on M4 Pro (158-token prompts, each in
+a new session, `--sessions 2`, the two builds alternating, 2 runs each, medians):
+
+| request | before (bd2b950) | taking the evicted caches |
+|---|---|---|
+| evicts a session (36) | 100.4 ms | 0.1 ms |
+| opens one in a free place (4) | 90.2 ms | 89.0 ms (still allocates) |
+
+Render plus prefill of an evicting request went from 1444 to 1359 ms.
 
 With the drafter, `draft_steps` counts the steps that drafted and `plain_steps` those the policy ran
 plain. `sample_ms` is the time spent choosing tokens (building the distribution and drawing), and
 `spec_policy` gives the server's policy.
 
-Tests (39, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (40, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -291,6 +300,7 @@ Tests (39, on the real tokenizer and a tiny model; each change has a planted bug
   calls;
 - user messages are written as the template writes them;
 - a session keeps its date; a new conversation starts from the system block's snapshot;
+- a new session starts empty in the caches of the one it evicts, and decodes as in a fresh engine;
 - routing finds a conversation's session, and a prompt-end checkpoint serves a client that drops
   the reply;
 - with reuse off every prompt is prefilled whole, and `--check-reuse` finds reuse equal to a

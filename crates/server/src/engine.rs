@@ -572,13 +572,27 @@ impl Engine {
         self.clock += 1;
         let mut evicted = None;
         if !self.sessions.contains_key(name) {
+            // The new session takes the evicted one's caches, emptied: a new cache of max_context
+            // positions costs ~90 ms of CPU on real Muse (its buffers are zeroed, the old ones
+            // freed). An emptied cache is a new one but for its slots' bytes, which are written
+            // before they are read.
+            let mut spare = None;
             while self.sessions.len() >= self.max_sessions.max(1) {
                 let oldest = self.sessions.iter().min_by_key(|(_, s)| s.last_used).map(|(k, _)| k.clone()).unwrap();
-                self.sessions.remove(&oldest);
+                let s = self.sessions.remove(&oldest).unwrap();
+                spare = Some((s.cache, s.draft));
                 evicted = Some(oldest);
             }
-            let cache = self.muse.new_cache(self.max_context, self.kv);
-            let draft = self.drafter.as_ref().map(Drafter::new_cache);
+            let (cache, draft) = match spare {
+                Some((mut cache, mut draft)) => {
+                    cache.truncate(0);
+                    if let Some(dc) = draft.as_mut() {
+                        dc.truncate(0);
+                    }
+                    (cache, draft)
+                }
+                None => (self.muse.new_cache(self.max_context, self.kv), self.drafter.as_ref().map(Drafter::new_cache)),
+            };
             let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
             let date = (self.today)();
             let policy = SpecPolicy { adaptive: self.spec_adaptive, ..SpecPolicy::default() };
@@ -898,8 +912,8 @@ impl Engine {
                 "predicted_per_second": gen.len().saturating_sub(1) as f64 / decode_s.max(1e-9),
                 "queue_ms": queue_ms,
                 // from taking the request to starting its prefill, on the CPU: routing (a new session
-                // allocates its cache), rendering and tokenizing the prompt, comparing it with the
-                // transcript, planning reuse
+                // allocates its caches unless it takes an evicted one's), rendering and tokenizing the
+                // prompt, comparing it with the transcript, planning reuse
                 "render_ms": render_ms,
                 // which session, picked how (named | continues | prefix | new), and which went for it
                 "session": name,
@@ -1503,6 +1517,27 @@ pub(crate) mod tests {
         let r = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
         assert_eq!(timing(&r, "snapshots_taken"), json!([]));
         assert_eq!(cached(&r), 0);
+    }
+
+    #[test]
+    fn a_new_session_starts_empty_in_the_caches_of_the_one_it_evicts() {
+        // one session: b evicts a and takes its caches, Muse's and the drafter's. a's prompt is
+        // b's and a decodes nothing past it, so caches that kept a's tokens would serve all of b
+        // but its last token; b must prefill from 0 and decode as in a fresh engine, without
+        // snapshots (as --snapshots 0 promises).
+        let mut e = tiny_drafting();
+        e.max_sessions = 1;
+        let mut a = sampled("a", 0.0, 1);
+        a["max_tokens"] = json!(1);
+        e.complete(&a).unwrap();
+        let b = e.complete(&sampled("b", 0.0, 1)).unwrap();
+        assert_eq!((timing(&b, "route"), timing(&b, "evicted")), (json!("named"), json!("a")));
+        assert_eq!(cached(&b), 0, "{}", b["timings"]);
+        assert!(timing(&b, "draft_steps").as_u64().unwrap() > 0, "{}", b["timings"]);
+        let mut fresh = tiny_drafting();
+        let want = fresh.complete(&sampled("b", 0.0, 1)).unwrap();
+        assert_eq!(e.sessions["b"].transcript, fresh.sessions["b"].transcript);
+        assert_eq!(b["choices"][0]["message"]["content"], want["choices"][0]["message"]["content"]);
     }
 
     fn reply_then(m: &[Value], r: &Value, user: &str) -> Vec<Value> {
