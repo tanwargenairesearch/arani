@@ -1,0 +1,11 @@
+[package]
+name = "vision"
+version = "0.1.0"
+edition.workspace = true
+description = "Muse Glimmer 1.5's vision encoder: a CPU float32 reference, checked stage by stage against transformers"
+
+[dependencies]
+muse = { path = "../muse" }
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
