@@ -387,16 +387,21 @@ Muse checks the drafts in one forward (`spec.rs`). What the engine needed:
   can pick the other token, as Python's A8 found. In the agent tasks below, one transcript of seven
   differed (by 12 tokens).
 
-**Measured** (real Muse, M4 Pro, k = 7 with a block of 8, the Python engine's best configuration):
+**Measured** (real Muse, M4 Pro, k = 7 with a block of 8, the Python engine's best configuration). Rust figures are per
+full step on the path the server uses (`examples/specstep` on the phase B baseline: bf16 KV, f16 prefill, 256 tokens,
+6 repeats over 2 runs, median; ranges in the parent project's `research/measurements/phase-b.md`):
 
 | | Rust | Python (A8) |
 |---|---|---|
-| verify, 8 rows | 109 ms | 110 ms |
-| draft | 14.7 ms (13.9 ms GPU); 18.8 ms with the top 16 picked on the CPU | 17.2 ms |
-| tokens per step, reference prompt | 4.60 | 3.85 (3 other prompts) |
+| verify, 8 rows | 119.7 ms (117.7 ms GPU) | 110 ms |
+| draft | 18.1 ms (17.4 ms GPU) | 17.2 ms |
+| whole step | 140.2 ms, 5.1 ms of it off the GPU | |
+| tokens per step, reference prompt | 4.55 | 3.85 (3 other prompts) |
 
-With the top 16 picked on the CPU, drafting took 18.8 ms, 5 ms of it reading the 7 × 202,048 logits;
-`topk` on the GPU brought it to 14.7 ms (measured 2026-12-21 on the phase B baseline, `tests/real.rs`). k = 15 with a block of 16 accepts more (5.75 tokens per step) but costs 193 ms to verify, so
+An earlier version of this table gave 109 ms to verify and 14.7 ms to draft. Those were averages over the 5 steps of
+`tests/real.rs`'s 24-token run, whose last step drafts nothing and verifies 1 row. On that same test path, picking the
+top 16 on the CPU instead of with `topk` on the GPU took 18.8 ms against 14.7, about 5 ms of it reading the
+7 × 202,048 logits. k = 15 with a block of 16 accepts more (5.75 tokens per step) but costs 193 ms to verify, so
 k = 7 stays the default (`--draft-k`, `--draft-block`).
 
 ## Measured on real Muse
