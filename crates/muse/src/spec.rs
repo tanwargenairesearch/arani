@@ -77,6 +77,25 @@ pub fn decode(
     k: usize,
     stop: &dyn Fn(u32) -> bool,
 ) -> Result<(Vec<u32>, SpecStats)> {
+    decode_each(muse, drafter, cache, dc, first, max_new, k, &mut |t| !stop(t))
+}
+
+/// decode, handing out each token as it is accepted: `on_token` sees every returned token once,
+/// in order, `first` included, while the next step hasn't run yet (a server streams them). It
+/// returns whether to go on: false ends decoding at that token (a stop token, or a client that
+/// left), with the caches as `decode` leaves them at a stop token. The tokens produced are
+/// `decode`'s.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_each(
+    muse: &Muse,
+    drafter: &Drafter,
+    cache: &mut Cache,
+    dc: &mut DraftCache,
+    first: u32,
+    max_new: usize,
+    k: usize,
+    on_token: &mut dyn FnMut(u32) -> bool,
+) -> Result<(Vec<u32>, SpecStats)> {
     if dc.len() != cache.len() {
         bail!("the drafter holds {} tokens, the cache {}", dc.len(), cache.len());
     }
@@ -84,7 +103,8 @@ pub fn decode(
     let mut stats = SpecStats::default();
     let mut out = vec![first];
     let mut anchor = first;
-    while out.len() < max_new && !stop(anchor) {
+    let mut go = on_token(first);
+    while go && out.len() < max_new {
         let l = cache.len();
         if l + 1 > cache.max_len {
             bail!("the cache is full ({} tokens)", cache.max_len);
@@ -107,7 +127,8 @@ pub fn decode(
             out.push(t);
             emitted += 1;
             anchor = t;
-            if stop(t) || out.len() >= max_new {
+            go = on_token(t);
+            if !go || out.len() >= max_new {
                 break;
             }
         }

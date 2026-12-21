@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mtl::{Batch, Buffer};
 use muse::checkpoint::Checkpoint;
-use muse::spec::{decode, generate};
+use muse::spec::{decode, decode_each, generate};
 use muse::{argmax, DraftCache, Drafter, KvType, Muse, Tap};
 
 fn fixture() -> PathBuf {
@@ -160,6 +160,56 @@ fn it_stops_at_a_stop_token_with_the_caches_as_plain_decoding_leaves_them() {
     let (tokens, _, _) = generate(&m, &d, &mut cache, &mut dc, &r.prompt, 99, 7, &|t| t == stop_at).unwrap();
     assert_eq!(tokens, r.greedy[..=end]);
     assert_eq!(cache.tokens, [&r.prompt[..], &r.greedy[..end]].concat());
+}
+
+/// Both caches after a prefill of `prompt` with the drafter reading its last window, and the first
+/// token, as generate starts decoding.
+fn start(m: &Muse, d: &Drafter, prompt: &[u32]) -> (muse::Cache, DraftCache, u32) {
+    let mut cache = m.new_cache(64, KvType::F32);
+    let mut dc = d.new_cache();
+    let from = prompt.len().saturating_sub(d.cfg.sliding_window);
+    let logits = m.prefill_tap(&mut cache, prompt, Some(&mut d.context(&mut dc, from))).unwrap().0;
+    (cache, dc, argmax(&logits))
+}
+
+#[test]
+fn decode_each_hands_out_every_token_once_in_order() {
+    // muse-server streams the tokens from this hook: one missing or repeated is a wrong reply
+    let r = reference();
+    for chunk in [512, 4] {
+        let (m, d) = load(chunk);
+        for k in [1, 3, 7] {
+            let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+            let mut seen = vec![];
+            let mut hook = |t: u32| {
+                seen.push(t);
+                true
+            };
+            let (tokens, _) = decode_each(&m, &d, &mut cache, &mut dc, first, r.greedy.len(), k, &mut hook).unwrap();
+            assert_eq!(tokens, r.greedy, "chunk {chunk}, k {k}");
+            assert_eq!(seen, tokens, "chunk {chunk}, k {k}: every token once, in order");
+        }
+    }
+}
+
+#[test]
+fn decode_each_stops_at_the_token_the_hook_refuses() {
+    // a stop token, or a client that left: decoding ends there, the caches as at a stop token
+    let r = reference();
+    let (m, d) = load(512);
+    for j in [0, 2, 5] {
+        let (mut cache, mut dc, first) = start(&m, &d, &r.prompt);
+        let mut calls = 0;
+        let mut hook = |_: u32| {
+            calls += 1;
+            calls <= j
+        };
+        let (tokens, _) = decode_each(&m, &d, &mut cache, &mut dc, first, 99, 7, &mut hook).unwrap();
+        assert_eq!(tokens, r.greedy[..=j], "refused token {j}");
+        assert_eq!(calls, j + 1, "no call after the hook said stop");
+        assert_eq!(cache.tokens, [&r.prompt[..], &r.greedy[..j]].concat());
+        assert_eq!(dc.tokens(), &cache.tokens[..]);
+    }
 }
 
 /// Plain greedy decoding on a fresh cache: the reference for prompts without a Python one.
