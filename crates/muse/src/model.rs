@@ -392,7 +392,8 @@ pub struct Muse {
     /// GPU seconds of all forwards so far (f64 bits), to tell GPU time from CPU overhead
     gpu_seconds: std::sync::atomic::AtomicU64,
     /// profiling: with Some, a forward runs each kind of kernel in a command buffer of its own and
-    /// adds the GPU seconds and dispatches per kind here (examples/profile.rs, examples/decode.rs)
+    /// adds the GPU seconds and dispatches per kind here (examples/profile.rs, examples/decode.rs);
+    /// a tap's copies and its own work go under "drafter context" (examples/draft_profile.rs)
     pub profile: Option<std::sync::Mutex<Vec<(&'static str, f64, usize)>>>,
     pub attn: Attention,
     /// longest forward pass (default CHUNK); sliding-window layers keep window + chunk slots
@@ -703,20 +704,7 @@ impl Muse {
 
     /// Profiling only: runs what `b` holds as `kind` and starts a new batch.
     fn cut(&self, b: &mut Batch, kind: &'static str) -> Result<()> {
-        if let Some(p) = &self.profile {
-            let done = std::mem::replace(b, self.gpu.batch());
-            let n = done.dispatches;
-            let t = done.run()?;
-            let mut p = p.lock().unwrap();
-            match p.iter_mut().find(|(k, _, _)| *k == kind) {
-                Some(e) => {
-                    e.1 += t;
-                    e.2 += n;
-                }
-                None => p.push((kind, t, n)),
-            }
-        }
-        Ok(())
+        profile_cut(&self.gpu, self.profile.as_ref(), b, kind)
     }
 
     fn norm(&self, b: &mut Batch, p: &Pipeline, x: Arg, w: Arg, out: Arg, n: usize, eps: f32, t: usize) {
@@ -865,6 +853,8 @@ impl Muse {
                         [t * hid, 1, 1],
                         [256, 1, 1],
                     );
+                    // the copy is the drafter's work: profiled with its context
+                    self.cut(&mut b, "drafter context")?;
                 }
             }
         }
@@ -897,6 +887,31 @@ impl Muse {
         }
         Ok(s.logits.to_vec())
     }
+}
+
+/// Profiling only (Muse::profile, Drafter::profile): with a profile, runs what `b` holds as a
+/// command buffer of its own, adds its GPU seconds and dispatches to `kind`, and leaves `b` a new,
+/// empty batch. Without one it does nothing: the work stays in one command buffer, in order.
+pub(crate) fn profile_cut(
+    gpu: &Gpu,
+    profile: Option<&std::sync::Mutex<Vec<(&'static str, f64, usize)>>>,
+    b: &mut Batch,
+    kind: &'static str,
+) -> Result<()> {
+    if let Some(p) = profile {
+        let done = std::mem::replace(b, gpu.batch());
+        let n = done.dispatches;
+        let t = done.run()?;
+        let mut p = p.lock().unwrap();
+        match p.iter_mut().find(|(k, _, _)| *k == kind) {
+            Some(e) => {
+                e.1 += t;
+                e.2 += n;
+            }
+            None => p.push((kind, t, n)),
+        }
+    }
+    Ok(())
 }
 
 /// The tap for one more call, keeping it for the next.

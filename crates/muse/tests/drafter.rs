@@ -6,7 +6,7 @@
 //! rows and leaves the caches as plain decoding does.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mtl::{Batch, Buffer};
 use muse::checkpoint::Checkpoint;
@@ -383,4 +383,40 @@ fn the_block_from_half_scales_and_offsets_is_bit_identical() {
     let (h16, d16) = (d.hidden(&m, &dc, *anchor, *n).unwrap(), d.propose(&m, &dc, *anchor, *n, 7).unwrap());
     assert!(h32.iter().zip(&h16).all(|(a, b)| a.to_bits() == b.to_bits()), "the block's hidden states differ");
     assert_eq!(d32, d16);
+}
+
+#[test]
+fn profiling_the_drafter_changes_no_bits() {
+    // Drafter::profile runs each kind of kernel of the block in a command buffer of its own, and
+    // Muse::profile the drafter's context work in Muse's forward: the same kernels in the same
+    // order, so the context, the block's hidden states and the drafts must be the same bits
+    let r = reference();
+    let same = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    let kinds = [
+        "embed", "norms", "conv kernel projection", "conv apply", "matmul q k v", "q/k norm + rope", "attention", "matmul o",
+        "matmul gate up", "swiglu", "matmul down", "lm_head", "hidden projection", "topk", "walk",
+    ];
+    for chunk in [512, 4] {
+        let (mut m, mut d) = load(chunk);
+        for (anchor, n, _, _) in &r.anchors {
+            let run = |m: &Muse, d: &Drafter| {
+                let dc = prefill(m, d, &r.context[..*n], 0);
+                (d.hidden(m, &dc, *anchor, *n).unwrap(), d.propose(m, &dc, *anchor, *n, 7).unwrap())
+            };
+            let (hidden, drafts) = run(&m, &d);
+            m.profile = Some(Mutex::new(vec![]));
+            d.profile = Some(Mutex::new(vec![]));
+            let (hidden_p, drafts_p) = run(&m, &d);
+            let muse_p = m.profile.take().unwrap().into_inner().unwrap();
+            let p = d.profile.take().unwrap().into_inner().unwrap();
+            assert!(same(&hidden, &hidden_p), "chunk {chunk}, anchor at {n}: the block's hidden states differ");
+            assert_eq!(drafts, drafts_p, "chunk {chunk}, anchor at {n}");
+            // every kind cut, in the order the block runs them; one attention per layer per block
+            assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), kinds, "chunk {chunk}");
+            assert!(p.iter().all(|x| x.2 > 0), "chunk {chunk}: a kind without dispatches: {p:?}");
+            let attention = p.iter().find(|x| x.0 == "attention").unwrap().2;
+            assert_eq!(attention, 2 * d.cfg.num_layers, "chunk {chunk}: hidden + propose");
+            assert!(muse_p.iter().any(|x| x.0 == "drafter context" && x.2 > 0), "chunk {chunk}: {muse_p:?}");
+        }
+    }
 }

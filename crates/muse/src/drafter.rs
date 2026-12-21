@@ -21,7 +21,7 @@ use mtl::{Arg, Batch, Buffer, Gpu, Pipeline};
 use serde_json::Value;
 
 use crate::checkpoint::Checkpoint;
-use crate::model::{kernel_defines, Muse, Tap, Q4, SRC};
+use crate::model::{kernel_defines, profile_cut, Muse, Tap, Q4, SRC};
 
 const DSRC: &str = include_str!("drafter.metal");
 const DMV_ROWS: usize = 4; // DR
@@ -228,6 +228,11 @@ pub struct Drafter {
     chunk: usize,
     /// GPU seconds of drafting forwards so far (f64 bits)
     gpu_seconds: std::sync::atomic::AtomicU64,
+    /// profiling, as Muse::profile: with Some, a drafting forward runs each kind of kernel in a
+    /// command buffer of its own and adds the GPU seconds and dispatches per kind here
+    /// (examples/draft_profile.rs). The context work runs in Muse's forward, as its "drafter
+    /// context".
+    pub profile: Option<std::sync::Mutex<Vec<(&'static str, f64, usize)>>>,
 }
 
 /// One sequence's drafter context: K/V of positions 0 .. len in a ring of window + chunk slots
@@ -450,6 +455,7 @@ impl Drafter {
             capture: gpu.zeros(chunk * cfg.target_layers.len() * cfg.hidden_size),
             chunk,
             gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
+            profile: None,
             layers,
             kn,
             cfg,
@@ -507,6 +513,11 @@ impl Drafter {
         Context { drafter: self, cache, from, scratch: None }
     }
 
+    /// Profiling only: runs what `b` holds as `kind` and starts a new batch (see `profile`).
+    fn cut(&self, b: &mut Batch, kind: &'static str) -> Result<()> {
+        profile_cut(&self.gpu, self.profile.as_ref(), b, kind)
+    }
+
     fn norm(&self, b: &mut Batch, x: Arg, w: &Buffer<f32>, out: Arg, t: usize) {
         b.groups(&self.kn.norm, &[x, w.arg(), out, Arg::u32(self.cfg.hidden_size as u32), Arg::f32(self.cfg.rms_norm_eps)], [t, 1, 1], [256, 1, 1]);
     }
@@ -547,7 +558,10 @@ impl Drafter {
     /// Runs the block for `anchor` at position `pos` (the cache's length), leaving the final-normed
     /// hidden states of rows first .. first + k in s.h, [k, hidden]. With `draft`, also picks k
     /// drafts from them into s.drafts: Muse's raw logits, each row's top-K, and the selector's walk,
-    /// all on the GPU.
+    /// all on the GPU. One command buffer; with `profile`, one per group of kernels, cut by kind:
+    /// "embed", "norms", "conv kernel projection" (dmv: a row's convolution coefficients), "conv
+    /// apply", "matmul q k v", "q/k norm + rope", "attention", "matmul o", "matmul gate up",
+    /// "swiglu", "matmul down", then with `draft` "lm_head", "hidden projection", "topk", "walk".
     #[allow(clippy::too_many_arguments)]
     fn block(&self, muse: &Muse, cache: &DraftCache, s: &mut Scratch, anchor: u32, pos: usize, first: usize, k: usize, draft: bool)
         -> Result<()> {
@@ -566,14 +580,20 @@ impl Drafter {
             [t, 1, 1],
             [256, 1, 1],
         );
+        self.cut(&mut b, "embed")?;
         for (i, l) in self.layers.iter().enumerate() {
             // attention, wrapped in its convolution
             self.norm(&mut b, x.arg(), &l.input_norm, h.arg(), t);
+            self.cut(&mut b, "norms")?;
             self.dmv(&mut b, &l.attn_proj, h.arg(), delta.arg(), t);
+            self.cut(&mut b, "conv kernel projection")?;
             self.conv(&mut b, h.arg(), delta, &l.attn_base, hc.arg(), 0, false, t);
+            self.cut(&mut b, "conv apply")?;
             muse.qmv_many(&mut b, &[(&l.q, q.arg()), (&l.k, kb.arg()), (&l.v, vb.arg())], hc.arg(), t);
+            self.cut(&mut b, "matmul q k v")?;
             self.qk_norm_rope(&mut b, q, c.num_heads, &l.q_norm, pos, t);
             self.qk_norm_rope(&mut b, kb, c.num_kv_heads, &l.k_norm, pos, t);
+            self.cut(&mut b, "q/k norm + rope")?;
             b.groups(
                 &self.kn.attn,
                 &[q.arg(), kb.arg(), vb.arg(), cache.k[i].arg(), cache.v[i].arg(), o.arg(), Arg::u32(c.num_heads as u32),
@@ -582,23 +602,37 @@ impl Drafter {
                 [t * c.num_heads, 1, 1],
                 [32, 1, 1],
             );
+            self.cut(&mut b, "attention")?;
             muse.qmv(&mut b, &l.o, o.arg(), a.arg(), t);
+            self.cut(&mut b, "matmul o")?;
             self.conv(&mut b, a.arg(), delta, &l.attn_base, x.arg(), 1, true, t);
+            self.cut(&mut b, "conv apply")?;
             // MLP, wrapped in its convolution
             self.norm(&mut b, x.arg(), &l.post_attn_norm, h.arg(), t);
+            self.cut(&mut b, "norms")?;
             self.dmv(&mut b, &l.mlp_proj, h.arg(), delta.arg(), t);
+            self.cut(&mut b, "conv kernel projection")?;
             self.conv(&mut b, h.arg(), delta, &l.mlp_base, hc.arg(), 0, false, t);
+            self.cut(&mut b, "conv apply")?;
             muse.qmv_many(&mut b, &[(&l.gate, m1.arg()), (&l.up, m2.arg())], hc.arg(), t);
+            self.cut(&mut b, "matmul gate up")?;
             b.threads(&self.kn.swiglu, &[m1.arg(), m2.arg(), Arg::u32((t * inter) as u32)], [t * inter, 1, 1], [256, 1, 1]);
+            self.cut(&mut b, "swiglu")?;
             muse.qmv(&mut b, &l.down, m1.arg(), a.arg(), t);
+            self.cut(&mut b, "matmul down")?;
             self.conv(&mut b, a.arg(), delta, &l.mlp_base, x.arg(), 1, true, t);
+            self.cut(&mut b, "conv apply")?;
         }
         self.norm(&mut b, x.arg_at(first * hid), &self.norm, h.arg(), k);
+        self.cut(&mut b, "norms")?;
         if draft {
             muse.qmv(&mut b, &muse.lm_head, h.arg(), logits.arg(), k); // raw: no output multiplier, no softcap
+            self.cut(&mut b, "lm_head")?;
             self.dmv(&mut b, &self.hidden_projection, h.arg(), hp.arg(), k);
+            self.cut(&mut b, "hidden projection")?;
             let threads = self.kn.topk.max_threads().min(1024) / 32 * 32;
             b.groups(&self.kn.topk, &[logits.arg(), cand.arg(), val.arg(), Arg::u32(c.vocab_size as u32)], [k, 1, 1], [threads, 1, 1]);
+            self.cut(&mut b, "topk")?;
             let cb = &self.codebooks;
             b.groups(
                 &self.kn.walk[cb.bf16 as usize],
@@ -607,7 +641,10 @@ impl Drafter {
                 [1, 1, 1],
                 [c.selector_top_k * 32, 1, 1],
             );
+            self.cut(&mut b, "walk")?;
         }
+        // with `profile`, what is left is empty: it only adds a command buffer's start-up to
+        // gpu_seconds (which, as Muse's, leaves out the profiled kinds)
         let gpu = b.run()?;
         let _ = self.gpu_seconds.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |x| {
             Some((f64::from_bits(x) + gpu).to_bits())
