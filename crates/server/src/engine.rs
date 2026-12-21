@@ -645,7 +645,8 @@ impl Engine {
         Ok((name, "new", evicted))
     }
 
-    /// A chat-completions request in, its response out (no streaming).
+    /// A chat-completions request in, its response out (no streaming): the tests' way in.
+    #[cfg(test)]
     pub fn complete(&mut self, body: &Value) -> Result<Value> {
         let req = crate::openai::request(body)?;
         let reply = self.run(&req, &mut |_| true)?;
