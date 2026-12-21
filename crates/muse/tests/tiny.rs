@@ -264,3 +264,29 @@ fn one_dispatch_for_q_k_v_gate_gives_the_same_bits() {
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "{rows} rows differ");
     }
 }
+
+#[test]
+fn half_scales_and_offsets_give_the_same_bits() {
+    // forwards of 5-8 rows (a speculative verify) read the checkpoint's half scales and offsets in
+    // the small-batch kernel unless sbmm_f16_params is off: every logit must be bit-identical, with
+    // q|k|v|gate and gate|up as one dispatch each and one per matrix, from a prompt already cached
+    let (prompt, _, _) = reference();
+    let mut half = model();
+    let mut table = model();
+    half.sbmm_f16_params = true;
+    table.sbmm_f16_params = false;
+    for fuse in [true, false] {
+        half.fuse_qkvg = fuse;
+        table.fuse_qkvg = fuse;
+        for rows in 5..=8 {
+            let (head, tail) = prompt.split_at(prompt.len() - rows);
+            let run = |m: &Muse| {
+                let mut cache = m.new_cache(64, KvType::F32);
+                m.forward(head, &mut cache, false).unwrap();
+                m.forward(tail, &mut cache, true).unwrap()
+            };
+            let (a, b) = (run(&half), run(&table));
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "fuse_qkvg {fuse}, {rows} rows differ");
+        }
+    }
+}

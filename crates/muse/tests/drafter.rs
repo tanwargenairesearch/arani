@@ -342,3 +342,19 @@ fn plain_steps_from_the_policy_give_the_same_tokens_and_caches() {
         assert!(stats.drafting_steps() > 0, "then it speculates: {:?}", stats.proposed);
     }
 }
+
+#[test]
+fn the_block_from_half_scales_and_offsets_is_bit_identical() {
+    // the block runs 8 rows and drafts 7 through Muse's lm_head: small-batch matmuls that read the
+    // half scales and offsets unless sbmm_f16_params is off
+    let r = reference();
+    let (mut m, d) = load(512);
+    let (anchor, n, _, _) = &r.anchors[0];
+    let dc = prefill(&m, &d, &r.context[..*n], 0);
+    m.sbmm_f16_params = false;
+    let (h32, d32) = (d.hidden(&m, &dc, *anchor, *n).unwrap(), d.propose(&m, &dc, *anchor, *n, 7).unwrap());
+    m.sbmm_f16_params = true;
+    let (h16, d16) = (d.hidden(&m, &dc, *anchor, *n).unwrap(), d.propose(&m, &dc, *anchor, *n, 7).unwrap());
+    assert!(h32.iter().zip(&h16).all(|(a, b)| a.to_bits() == b.to_bits()), "the block's hidden states differ");
+    assert_eq!(d32, d16);
+}

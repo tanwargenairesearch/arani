@@ -356,6 +356,11 @@ pub struct Muse {
     /// gate and up; the drafter's q, k and v) as one dispatch where the small-batch kernel takes
     /// them (5-8 rows: a speculative verify, a drafter block). Default true; the same values.
     pub fuse_qkvg: bool,
+    /// with Matmul::Mlx: 5-8-row matmuls (the small-batch kernel) read each matrix's own half
+    /// scales and offsets, mapped from the checkpoint, rather than MLX's float32 scales and biases
+    /// computed from them at load: half the bytes, read once per group. Default true; the same
+    /// values, bit for bit.
+    pub sbmm_f16_params: bool,
     /// the 16-bit prefill matmuls' input and output, grown as needed
     scratch16: std::sync::Mutex<(Buffer<u16>, Buffer<u16>)>,
     /// GPU seconds of all forwards so far (f64 bits), to tell GPU time from CPU overhead
@@ -452,6 +457,7 @@ impl Muse {
             use_qmm: true,
             prefill: Prefill::F32,
             fuse_qkvg: true,
+            sbmm_f16_params: true,
             scratch16: std::sync::Mutex::new((gpu.zeros(0), gpu.zeros(0))),
             gpu_seconds: std::sync::atomic::AtomicU64::new(0f64.to_bits()),
             profile: None,
@@ -597,9 +603,19 @@ impl Muse {
             && ws.iter().all(|(w, _)| w.k == k)
             && crate::smallbatch::SmallBatch::supports_many(&ns, k, t)
         {
-            let mats: Vec<_> =
-                ws.iter().map(|(w, y)| (w.codes.arg(), w.mlx_scales.arg(), w.mlx_biases.arg(), y.clone(), w.n)).collect();
-            self.kn.small.encode_many(b, &mats, x, k, t);
+            let half = self.sbmm_f16_params;
+            let mats: Vec<_> = ws
+                .iter()
+                .map(|(w, y)| {
+                    let (sc, bi) = if half { (w.scales.arg(), w.offsets.arg()) } else { (w.mlx_scales.arg(), w.mlx_biases.arg()) };
+                    (w.codes.arg(), sc, bi, y.clone(), w.n)
+                })
+                .collect();
+            if half {
+                self.kn.small.encode_many16(b, &mats, x, k, t);
+            } else {
+                self.kn.small.encode_many(b, &mats, x, k, t);
+            }
         } else {
             for (w, y) in ws {
                 self.qmv(b, w, x.clone(), y.clone(), t);
@@ -610,7 +626,9 @@ impl Muse {
     pub(crate) fn qmv(&self, b: &mut Batch, w: &Q4, x: mtl::Arg, y: mtl::Arg, t: usize) {
         if self.matmul == Matmul::Mlx {
             let (codes, s, bias) = (w.codes.arg(), w.mlx_scales.arg(), w.mlx_biases.arg());
-            if crate::smallbatch::SmallBatch::supports(w.n, w.k, t) {
+            if self.sbmm_f16_params && crate::smallbatch::SmallBatch::supports16(w.n, w.k, t) {
+                self.kn.small.encode16(b, codes, w.scales.arg(), w.offsets.arg(), x, y, w.n, w.k, t);
+            } else if crate::smallbatch::SmallBatch::supports(w.n, w.k, t) {
                 self.kn.small.encode(b, codes, s, bias, x, y, w.n, w.k, t);
             } else if t > 4 && self.prefill == Prefill::F16 {
                 let mut sc = self.scratch16.lock().unwrap();

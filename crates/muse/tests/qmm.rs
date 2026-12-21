@@ -182,3 +182,129 @@ fn several_matrices_in_one_dispatch_match_one_dispatch_each_bit_for_bit() {
     assert!(!SmallBatch::supports_many(&[128, 40], k, 8));
     assert!(!SmallBatch::supports_many(&[32, 32, 32, 32, 32], k, 8));
 }
+
+/// Random group parameters for `count` groups. Plain: like the tests above. Hard: what the half
+/// parameter kernels must get right on the GPU. A third of the offsets are tiny halves with all
+/// their significant bits (|o| < 2^-7, subnormal ones included), where q + o is not a float: so
+/// (q + o) * s, what fast-math could make of q * s + o * s, rounds differently. A third are any
+/// finite half within ±64, a third near -8 like Meta's. One scale in eight is a subnormal half.
+fn group_params(r: &mut Rng, count: usize, hard: bool) -> (Vec<f16>, Vec<f16>) {
+    let mut scales = Vec::with_capacity(count);
+    let mut offsets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let s = if hard && r.next() % 8 == 0 {
+            f16::from_bits(1 + (r.next() % 1023) as u16)
+        } else {
+            f16::from_f32(0.02 + 0.03 * r.f().abs())
+        };
+        let kind = if hard { r.next() % 3 } else { 0 };
+        let o = match kind {
+            0 => f16::from_f32(-8.0 + r.f()),
+            1 => f16::from_bits((r.next() as u16) & 0x9fff), // either sign, exponent field 0-7
+            _ => loop {
+                let h = f16::from_bits(r.next() as u16);
+                if h.is_finite() && h.to_f32().abs() <= 64.0 {
+                    break h;
+                }
+            },
+        };
+        scales.push(s);
+        offsets.push(o);
+    }
+    (scales, offsets)
+}
+
+/// Whether factoring q * s + s * o into (q + o) * s changes some weight (q 0-15) in float32.
+fn factoring_changes_a_weight(scales: &[f16], offsets: &[f16]) -> bool {
+    scales.iter().zip(offsets).any(|(s, o)| {
+        let (s, o) = (s.to_f32(), o.to_f32());
+        (0..16).any(|q| {
+            let q = q as f32;
+            (q + o) * s != q * s + s * o
+        })
+    })
+}
+
+fn differing(a: &[f32], b: &[f32]) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|(p, q)| p.to_bits() != q.to_bits()).count()
+}
+
+/// The 5-8-row kernels from Meta's half scales and offsets (encode16, encode_many16) give what
+/// the same kernels give from MLX's float32 tables (encode, encode_many), bit for bit: one matrix
+/// at a time and several in one dispatch, with plain and hard group parameters (group_params), in
+/// both tile shapes the half kernels take.
+#[test]
+fn half_scales_and_offsets_give_the_float32_tables_bits() {
+    let gpu = Gpu::new().unwrap();
+    let sbs = [
+        ("tiles (1, 4, 1)", SmallBatch::with_half_tiles(&gpu, 256, (1, 4, 1)).unwrap()),
+        ("tiles (1, 2, 2)", SmallBatch::with_half_tiles(&gpu, 256, (1, 2, 2)).unwrap()),
+    ];
+    let mut r = Rng(31);
+    for hard in [false, true] {
+        // one matrix at a time
+        for (n, k) in [(96usize, 768usize), (48, 256), (32, 1024)] {
+            let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+            let (s16, o16) = group_params(&mut r, n * k / 256, hard);
+            assert!(!hard || factoring_changes_a_weight(&s16, &o16), "n={n} k={k}: the hard parameters test nothing");
+            let (ms, mb) = scales_and_biases(&s16, &o16);
+            let (cb, s32, b32) = (gpu.buffer(&codes), gpu.buffer(&ms), gpu.buffer(&mb));
+            let (sh, oh) = (gpu.buffer(&s16), gpu.buffer(&o16));
+            for t in 5..=8 {
+                assert!(SmallBatch::supports16(n, k, t));
+                let x: Vec<f32> = (0..t * k).map(|_| r.f()).collect();
+                let xb = gpu.buffer(&x);
+                let want = gpu.zeros::<f32>(t * n);
+                let got: Vec<_> = sbs.iter().map(|_| gpu.zeros::<f32>(t * n)).collect();
+                let mut b = gpu.batch();
+                sbs[0].1.encode(&mut b, cb.arg(), s32.arg(), b32.arg(), xb.arg(), want.arg(), n, k, t);
+                for ((_, sb), y) in sbs.iter().zip(&got) {
+                    sb.encode16(&mut b, cb.arg(), sh.arg(), oh.arg(), xb.arg(), y.arg(), n, k, t);
+                }
+                b.run().unwrap();
+                let want = want.to_vec();
+                assert!(want.iter().any(|v| *v != 0.0));
+                for ((tiles, _), y) in sbs.iter().zip(&got) {
+                    let d = differing(&want, &y.to_vec());
+                    assert_eq!(d, 0, "{tiles}, hard {hard}, n={n} k={k} t={t}: {d} of {} outputs differ", want.len());
+                }
+            }
+        }
+        // several in one dispatch, of different row counts (q|k|v|gate's shape)
+        let k = 512;
+        let mut mats = vec![];
+        for n in [128usize, 32, 64, 96] {
+            let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
+            let (s16, o16) = group_params(&mut r, n * k / 256, hard);
+            let (ms, mb) = scales_and_biases(&s16, &o16);
+            mats.push((gpu.buffer(&codes), gpu.buffer(&ms), gpu.buffer(&mb), gpu.buffer(&s16), gpu.buffer(&o16), n));
+        }
+        for count in 1..=4 {
+            for t in 5..=8 {
+                let x: Vec<f32> = (0..t * k).map(|_| r.f()).collect();
+                let xb = gpu.buffer(&x);
+                let ms = &mats[..count];
+                let want: Vec<_> = ms.iter().map(|m| gpu.zeros::<f32>(t * m.5)).collect();
+                let got: Vec<Vec<_>> = sbs.iter().map(|_| ms.iter().map(|m| gpu.zeros::<f32>(t * m.5)).collect()).collect();
+                let mut b = gpu.batch();
+                let args: Vec<_> = ms.iter().zip(&want).map(|(m, y)| (m.0.arg(), m.1.arg(), m.2.arg(), y.arg(), m.5)).collect();
+                sbs[0].1.encode_many(&mut b, &args, xb.arg(), k, t);
+                for ((_, sb), ys) in sbs.iter().zip(&got) {
+                    let args: Vec<_> = ms.iter().zip(ys).map(|(m, y)| (m.0.arg(), m.3.arg(), m.4.arg(), y.arg(), m.5)).collect();
+                    sb.encode_many16(&mut b, &args, xb.arg(), k, t);
+                }
+                b.run().unwrap();
+                for ((tiles, _), ys) in sbs.iter().zip(&got) {
+                    for (i, (w, y)) in want.iter().zip(ys).enumerate() {
+                        let (w, y) = (w.to_vec(), y.to_vec());
+                        assert!(w.iter().any(|v| *v != 0.0));
+                        let d = differing(&w, &y);
+                        let what = format!("{tiles}, hard {hard}, {count} matrices, {t} rows: matrix {i}");
+                        assert_eq!(d, 0, "{what}, {d} of {} outputs differ", w.len());
+                    }
+                }
+            }
+        }
+    }
+}
