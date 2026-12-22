@@ -1,6 +1,9 @@
 
 // ---- muse: qmv16.metal (compiled after mlx/quantized.metal, whose helpers it calls)
 //
+// Adapted from MLX (https://github.com/ml-explore/mlx, mlx/backend/metal/kernels/quantized.h):
+// Copyright © 2023-2024 Apple Inc., MIT License (mlx/LICENSE in this directory). See NOTICE.
+//
 // MLX's 4-bit matrix-vector kernels, qmv_fast_impl and qmv_impl (mlx/quantized.metal), for float
 // activations and groups of 256, reading the checkpoint's own group parameters: Meta's half scale s
 // and offset o per group (w = (q + o) * s), mapped, instead of MLX's float32 tables scale = float(s)

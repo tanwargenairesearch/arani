@@ -2,6 +2,8 @@
 name = "mtl"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "A thin Metal compute runtime: shared buffers, runtime-compiled kernels, batched dispatch"
 
 [dependencies]

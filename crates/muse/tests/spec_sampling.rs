@@ -1,5 +1,5 @@
 //! Sampling-aware speculative decoding (spec::accept_sampled), checked on the CPU against exact
-//! plain sampling, as in research/measurements/scripts/phase-a/spec_sampling_proto.py (A4).
+//! plain sampling, as the Python reference engine's prototype checked it.
 //!
 //! A synthetic target over V tokens whose logits depend on the last two tokens (a fixed random
 //! table), turned into distributions by spec::Sampling exactly as the engine does, and a synthetic
