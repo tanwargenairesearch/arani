@@ -8,7 +8,7 @@ long the rest takes to prefill.
     python3 -I bfcl_first_prompts.py BFCL_DATA_DIR TEST_IDS_JSON > bfcl_first_prompts.jsonl
 
 BFCL_DATA_DIR holds BFCL_v4_multi_turn_base.json and multi_turn_func_doc/; TEST_IDS_JSON is the
-run's test_case_ids_to_generate.json (both are copied under research/measurements/data/phase-a/).
+run's test_case_ids_to_generate.json.
 """
 import json
 import sys

@@ -2,6 +2,8 @@
 name = "chat"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "Muse's chat format in Rust: tokenizer, Meta's Jinja chat template, message and tool-call parsing"
 
 [dependencies]

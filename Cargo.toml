@@ -5,6 +5,9 @@ members = ["crates/mtl", "crates/muse", "crates/chat", "crates/server", "crates/
 [workspace.package]
 edition = "2021"
 license = "Apache-2.0"
+# Not for crates.io: the crate names (mtl, muse, chat, server, bench, vision) are taken there.
+publish = false
+# repository = "https://github.com/<owner>/muse-rs"   # set once the public repo exists
 
 [workspace.dependencies]
 objc2 = "0.6"

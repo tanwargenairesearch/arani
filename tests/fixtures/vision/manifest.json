@@ -1661,7 +1661,7 @@
   "source": "not part of the fixtures: /Library/User Pictures/Animals/Owl.heic converted to a 640x640 PNG with `sips -s format png -Z 640`, passed with --natural; sanity statistics only"
  },
  "generator": "muse-rs/scripts/make_vision_fixture.py",
- "command": "cd muse-rs && nice -n 19 ~/.pyenv/versions/lmdev01/bin/python scripts/make_vision_fixture.py   (this manifest's natural_photo_sanity came from an extra --natural PATH)",
+ "command": "cd muse-rs && nice -n 19 python3 scripts/make_vision_fixture.py   (this manifest's natural_photo_sanity came from an extra --natural PATH)",
  "checkpoint": {
   "repo": "meta-models/Muse-Glimmer-1.5-30B-INT4",
   "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",

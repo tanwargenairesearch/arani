@@ -2,6 +2,8 @@
 name = "vision"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
+publish.workspace = true
 description = "Muse Glimmer 1.5's vision encoder: a CPU float32 reference, checked stage by stage against transformers"
 
 [dependencies]

@@ -1,6 +1,6 @@
 //! Muse Glimmer 1.5's vision encoder on the CPU in float32: slow and plain, written to reproduce
-//! transformers' `MuseGlimmerModel.get_image_features` stage by stage (the architecture is in
-//! research/vision-spec.md, the reference tensors come from scripts/make_vision_fixture.py).
+//! transformers' `MuseGlimmerModel.get_image_features` stage by stage (the reference tensors come
+//! from scripts/make_vision_fixture.py).
 //!
 //! ```text
 //! pixel_values [patches, 1176]
