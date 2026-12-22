@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/mtl", "crates/muse", "crates/chat", "crates/server", "crates/bench", "crates/vision"]
+# Every directory under crates/ is a member, so each must hold a Cargo.toml.
+members = ["crates/*"]
 
 [workspace.package]
 edition = "2021"
