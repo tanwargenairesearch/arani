@@ -21,8 +21,9 @@ pub trait Tap<M: ?Sized> {
     /// The tap points it reads, as the model numbers them (Muse: the layer outputs 0 .. num_layers;
     /// a model may add its final-norm output as index num_layers).
     fn layers(&self) -> &[usize];
-    /// At least chunk x layers().len() x hidden floats: row r of a chunk holds its token r's
-    /// outputs of layers() side by side.
+    /// Row r of a chunk holds token r's values at layers() side by side, each point as wide as
+    /// the model documents for it (Muse: hidden; a multi-stream residual is wider): at least chunk
+    /// x the sum of those widths floats.
     fn buffer(&self) -> &Buffer<f32>;
     /// Whether it reads the chunk of t tokens at positions pos0 ..
     fn wants(&self, pos0: usize, t: usize) -> bool;
@@ -107,12 +108,30 @@ pub trait Model {
 
 /// A drafter's own per-sequence state (DFlash: its context K/V in a ring).
 pub trait DraftState {
+    /// A copy of the state, kept beside the target's snapshot (a server's snapshot pairs): a
+    /// drafter whose state can't be rebuilt from the target's (an MTP layer's own KV over the
+    /// whole sequence) keeps it here; DFlash keeps nothing (`()`).
+    type Snap;
+
     /// Positions it has context for (in step with the target's state between steps).
     fn len(&self) -> usize;
     /// Bytes of state it holds.
     fn bytes(&self) -> usize;
     /// Forgets everything: the next forward that feeds it starts it over.
     fn reset(&mut self);
+    /// A copy of the state as it is now.
+    fn snapshot(&self) -> Self::Snap;
+    /// Puts a snapshot's state in this one, to go with the target state restored from its pair
+    /// (DFlash: a reset, as before snapshots had drafter halves).
+    fn restore(&mut self, s: &Self::Snap) -> Result<()>;
+}
+
+/// A state's contents in logical order, for tests that compare two states (after a rollback
+/// against a twin that decoded plainly): named parts (KV by position with ring layouts undone,
+/// recurrent states, pooled keys, a drafter's own KV), 16-bit values widened to f32. Test-only;
+/// each model implements it for its own state types.
+pub trait StateDump {
+    fn dump(&self) -> Vec<(String, Vec<f32>)>;
 }
 
 /// A drafter for model `M`: guesses the tokens after an anchor, for one verify forward of `M` to

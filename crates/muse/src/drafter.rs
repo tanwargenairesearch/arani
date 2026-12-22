@@ -765,6 +765,8 @@ impl Drafter {
 
 /// The drafter's context as arani_core's draft state: `reset` forgets every position.
 impl arani_core::DraftState for DraftCache {
+    type Snap = ();
+
     fn len(&self) -> usize {
         DraftCache::len(self)
     }
@@ -773,6 +775,11 @@ impl arani_core::DraftState for DraftCache {
     }
     fn reset(&mut self) {
         self.truncate(0)
+    }
+    fn snapshot(&self) {}
+    fn restore(&mut self, _: &()) -> Result<()> {
+        self.truncate(0);
+        Ok(())
     }
 }
 

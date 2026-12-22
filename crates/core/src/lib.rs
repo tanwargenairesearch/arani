@@ -14,7 +14,7 @@ pub mod qmv16;
 pub mod smallbatch;
 pub mod spec;
 
-pub use model::{DraftState, Drafter, Model, SeqState, Tap};
+pub use model::{DraftState, Drafter, Model, SeqState, StateDump, Tap};
 
 /// The index of the largest value, the first of equals.
 pub fn argmax(x: &[f32]) -> u32 {
