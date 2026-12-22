@@ -458,7 +458,8 @@ Tested against a scripted HTTP server, so no model is needed:
 - tool calls, the errors the model sees, and what goes back;
 - every stop reason;
 - path confinement;
-- pytest output and its timeout.
+- pytest output and its timeout (an ignored test, as it needs pytest:
+  `cargo test -p arani-bench --test harness -- --ignored`).
 
 ## R3 and R5: MLX's matmul kernels, vendored
 

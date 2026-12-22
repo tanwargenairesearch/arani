@@ -90,9 +90,21 @@ fn tools() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// Needs pytest in the python3 the workspace runs (Workspace::python, found from a scratch
+/// directory), which a clean checkout doesn't provide: ignored, and failing when pytest is missing.
+/// `cargo test -p arani-bench --test harness -- --ignored` runs it.
 #[test]
+#[ignore = "needs pytest in the python3 a scratch directory runs"]
 fn run_tests_reports_pytest_and_times_out() {
     let (d, mut ws) = workspace();
+    let pytest = std::process::Command::new(&ws.python).args(["-c", "import pytest"]).current_dir(&ws.root).output();
+    assert!(
+        pytest.as_ref().is_ok_and(|o| o.status.success()),
+        "this test needs pytest in {}, the python3 run from {}: install it there (python3 -m pip install pytest) \
+         or point a version manager at a Python that has it",
+        ws.python,
+        ws.root.display()
+    );
     ws.tests = true;
     fs::write(ws.root.join("test_t.py"), "def test_ok():\n    assert 1\n\ndef test_bad():\n    assert 0\n").unwrap();
     let out = ws.call("run_tests", &json!({"path": "test_t.py"})).unwrap();
