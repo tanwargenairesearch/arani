@@ -22,13 +22,16 @@
 //! drawn from max(p - q, 0) renormalized, which is p with d removed; if every draft is accepted,
 //! the next token is drawn from the last row. The tokens are then distributed exactly as plain
 //! sampling from Muse (Leviathan et al. 2023, Chen et al. 2023), whatever the drafter proposes.
+//!
+//! The loop is generic over the model and its drafter (`M: Model, D: Drafter<M>`, statically
+//! dispatched): Muse and the DFlash drafter above, whose `commit`s are the truncates it always did.
 
 use std::time::Instant;
 
 use anyhow::{bail, Result};
 
-use crate::drafter::{DraftCache, Drafter};
-use crate::model::{argmax, Cache, Muse};
+use crate::argmax;
+use crate::model::{DraftState, Drafter, Model, SeqState};
 
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
@@ -195,20 +198,23 @@ impl SpecPolicy {
 /// the last window of it, then decodes speculatively. Returns the tokens and the number of prompt
 /// tokens reused.
 #[allow(clippy::too_many_arguments)]
-pub fn generate(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+pub fn generate<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     prompt: &[u32],
     max_new: usize,
     k: usize,
     stop: &dyn Fn(u32) -> bool,
 ) -> Result<(Vec<u32>, usize, SpecStats)> {
-    let from = prompt.len().saturating_sub(drafter.cfg.sliding_window);
-    let mut tap = drafter.context(dc, from);
-    let (logits, reused) = muse.prefill_tap(cache, prompt, Some(&mut tap))?;
-    let (tokens, stats) = decode(muse, drafter, cache, dc, argmax(&logits), max_new, k, stop)?;
+    let from = prompt.len().saturating_sub(d.context_window());
+    let mut tap = d.context(ds, from);
+    let (logits, reused) = m.prefill(st, prompt, Some(&mut tap))?;
+    // the tap borrows ds, and a drafter's Context may use the borrow when dropped: gone before
+    // decode takes ds
+    drop(tap);
+    let (tokens, stats) = decode(m, d, st, ds, argmax(&logits), max_new, k, stop)?;
     Ok((tokens, reused, stats))
 }
 
@@ -217,17 +223,17 @@ pub fn generate(
 /// `first` on, ending at the first token where `stop` holds. Both caches end up holding every
 /// returned token but the last, as after plain decoding.
 #[allow(clippy::too_many_arguments)]
-pub fn decode(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+pub fn decode<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     first: u32,
     max_new: usize,
     k: usize,
     stop: &dyn Fn(u32) -> bool,
 ) -> Result<(Vec<u32>, SpecStats)> {
-    decode_each(muse, drafter, cache, dc, first, max_new, k, &mut |t| !stop(t))
+    decode_each(m, d, st, ds, first, max_new, k, &mut |t| !stop(t))
 }
 
 /// decode, handing out each token as it is accepted: `on_token` sees every returned token once,
@@ -236,24 +242,24 @@ pub fn decode(
 /// left), with the caches as `decode` leaves them at a stop token. The tokens produced are
 /// `decode`'s.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_each(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+pub fn decode_each<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     first: u32,
     max_new: usize,
     k: usize,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<(Vec<u32>, SpecStats)> {
-    let v = muse.cfg.vocab_size;
+    let v = m.vocab();
     // the drafts that match Muse's greedy picks, then Muse's own pick after them
     let mut greedy = |drafts: &[u32], logits: &[f32]| {
         let y: Vec<u32> = (0..=drafts.len()).map(|i| argmax(&logits[i * v..(i + 1) * v])).collect();
         let n = drafts.iter().zip(&y).take_while(|(d, y)| d == y).count();
         (n, y[n])
     };
-    steps(muse, drafter, cache, dc, first, max_new, k, &mut greedy, None, on_token, None)
+    steps(m, d, st, ds, first, max_new, k, &mut greedy, None, on_token, None)
 }
 
 /// decode_each with sampling: `first` is the token sampled after the prompt, `dist` turns a row of
@@ -262,11 +268,11 @@ pub fn decode_each(
 /// (see the module doc); with the same seed they differ from plain sampling's, not in law.
 /// `policy` decides, step by step, whether to draft at all (SpecPolicy).
 #[allow(clippy::too_many_arguments)]
-pub fn decode_each_sampled(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+pub fn decode_each_sampled<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     first: u32,
     max_new: usize,
     k: usize,
@@ -275,9 +281,9 @@ pub fn decode_each_sampled(
     policy: &mut SpecPolicy,
     on_token: &mut dyn FnMut(u32) -> bool,
 ) -> Result<(Vec<u32>, SpecStats)> {
-    let v = muse.cfg.vocab_size;
+    let v = m.vocab();
     let mut judge = |drafts: &[u32], logits: &[f32]| accept_sampled(drafts, &mut |i| dist(&logits[i * v..(i + 1) * v]), rng);
-    steps(muse, drafter, cache, dc, first, max_new, k, &mut judge, Some(policy), on_token, None)
+    steps(m, d, st, ds, first, max_new, k, &mut judge, Some(policy), on_token, None)
 }
 
 /// One step of the speculative loop as the judge saw it, for an observer (measurement probes):
@@ -297,11 +303,11 @@ pub struct StepView<'a> {
 /// are emitted and the caches rewound; an error from `observe` ends decoding with that error. The
 /// observer sees and changes nothing the loop uses, so the tokens are decode_each_sampled's.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_each_sampled_observed(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+pub fn decode_each_sampled_observed<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     first: u32,
     max_new: usize,
     k: usize,
@@ -311,20 +317,20 @@ pub fn decode_each_sampled_observed(
     on_token: &mut dyn FnMut(u32) -> bool,
     observe: &mut dyn FnMut(&StepView<'_>) -> Result<()>,
 ) -> Result<(Vec<u32>, SpecStats)> {
-    let v = muse.cfg.vocab_size;
+    let v = m.vocab();
     let mut judge = |drafts: &[u32], logits: &[f32]| accept_sampled(drafts, &mut |i| dist(&logits[i * v..(i + 1) * v]), rng);
-    steps(muse, drafter, cache, dc, first, max_new, k, &mut judge, Some(policy), on_token, Some(observe))
+    steps(m, d, st, ds, first, max_new, k, &mut judge, Some(policy), on_token, Some(observe))
 }
 
 /// The speculative loop: draft, verify in one forward, let `judge` (drafts, logits of every row)
 /// say how many drafts to keep and which token follows them, show `observe` the step, emit,
 /// rewind both caches.
 #[allow(clippy::too_many_arguments)]
-fn steps(
-    muse: &Muse,
-    drafter: &Drafter,
-    cache: &mut Cache,
-    dc: &mut DraftCache,
+fn steps<M: Model, D: Drafter<M>>(
+    m: &M,
+    d: &D,
+    st: &mut M::State,
+    ds: &mut D::State,
     first: u32,
     max_new: usize,
     k: usize,
@@ -333,27 +339,27 @@ fn steps(
     on_token: &mut dyn FnMut(u32) -> bool,
     mut observe: Option<&mut dyn FnMut(&StepView<'_>) -> Result<()>>,
 ) -> Result<(Vec<u32>, SpecStats)> {
-    if dc.len() != cache.len() {
-        bail!("the drafter holds {} tokens, the cache {}", dc.len(), cache.len());
+    if ds.len() != st.len() {
+        bail!("the drafter holds {} tokens, the cache {}", ds.len(), st.len());
     }
     let mut stats = SpecStats::default();
     let mut out = vec![first];
     let mut anchor = first;
     let mut go = on_token(first);
     while go && out.len() < max_new {
-        let l = cache.len();
-        if l + 1 > cache.max_len {
-            bail!("the cache is full ({} tokens)", cache.max_len);
+        let l = st.len();
+        if l + 1 > st.max_len() {
+            bail!("the cache is full ({} tokens)", st.max_len());
         }
         // a step writes at most CHUNK positions past what it keeps (Cache::truncate)
-        let kk = k.min(max_new - out.len() - 1).min(drafter.block - 1).min(muse.chunk - 1).min(cache.max_len - l - 1);
+        let kk = k.min(max_new - out.len() - 1).min(d.max_drafts()).min(m.chunk() - 1).min(st.max_len() - l - 1);
         // a plain step is a step without drafts: one row, the drafter's context kept in step
         let kk = if policy.as_ref().is_none_or(|p| p.speculate()) { kk } else { 0 };
         let t0 = Instant::now();
-        let drafts = drafter.propose(muse, dc, anchor, l, kk)?;
+        let drafts = d.propose(m, st, ds, anchor, l, kk)?;
         let t1 = Instant::now();
         let feed: Vec<u32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
-        let logits = muse.forward_tap(&feed, cache, true, Some(&mut drafter.context(dc, 0)))?;
+        let logits = m.forward(&feed, st, true, Some(&mut d.context(ds, 0)))?;
         stats.draft_seconds += (t1 - t0).as_secs_f64();
         stats.verify_seconds += t1.elapsed().as_secs_f64();
         let (n, next) = judge(&drafts, &logits);
@@ -381,9 +387,9 @@ fn steps(
                 break;
             }
         }
-        // keep the old anchor and every emitted token but the last
-        cache.truncate(l + emitted);
-        dc.truncate(l + emitted);
+        // keep the old anchor and every emitted token but the last; the anchor is now the last
+        st.commit(l + emitted);
+        d.commit(m, st, ds, l + emitted, anchor)?;
     }
     Ok((out, stats))
 }

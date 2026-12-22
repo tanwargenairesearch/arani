@@ -914,15 +914,7 @@ fn common_reachable(tokens: &[u32], ids: &[u32], min_ring: usize, window: usize)
     ((keep + 1).saturating_sub(window) >= oldest).then_some(keep)
 }
 
-pub fn argmax(x: &[f32]) -> u32 {
-    let mut best = 0;
-    for (i, &v) in x.iter().enumerate() {
-        if v > x[best] {
-            best = i;
-        }
-    }
-    best as u32
-}
+pub use arani_core::argmax;
 
 /// Muse's cache as arani_core's sequence state: each method is Cache's own, and `commit` is
 /// `truncate` (a speculative step writes at most a chunk past what it keeps).
