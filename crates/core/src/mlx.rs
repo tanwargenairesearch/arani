@@ -34,6 +34,10 @@ MUSE_KERNEL("muse_qmm_t_half_64x64_unaligned", affine_qmm_t, half, 256, 4, false
 "#
 );
 
+/// MLX's template text alone (mlx/quantized.metal), for kernel sources that instantiate its
+/// templates in their own source strings, so that the strings above stay as they are.
+pub const QUANTIZED_SRC: &str = include_str!("mlx/quantized.metal");
+
 /// The group size the kernels are instantiated for.
 pub const GROUP: usize = 256;
 

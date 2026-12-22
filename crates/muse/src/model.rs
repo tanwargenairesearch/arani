@@ -71,30 +71,8 @@ pub fn kernel_defines(head_dim: usize) -> Vec<(&'static str, String)> {
 /// Longest forward pass; longer prompts run in chunks. Sliding-window layers keep window + this.
 pub const CHUNK: usize = 512;
 
-/// How the KV cache stores keys and values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KvType {
-    F32,
-    BF16,
-}
-
-impl KvType {
-    pub fn size(self) -> usize {
-        match self {
-            KvType::F32 => 4,
-            KvType::BF16 => 2,
-        }
-    }
-    fn index(self) -> usize {
-        self as usize
-    }
-    pub fn msl(self) -> &'static str {
-        match self {
-            KvType::F32 => "float",
-            KvType::BF16 => "bfloat",
-        }
-    }
-}
+// How the KV cache stores keys and values: arani_core's, shared with the kernels there.
+pub use arani_core::KvType;
 
 /// A linear layer [n out, k in] in Meta's packed INT4 format, as stored.
 pub struct Q4 {

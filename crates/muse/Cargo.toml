@@ -8,6 +8,7 @@ description = "Muse Glimmer 1.5 (text decoder) on raw Metal, reading Meta's pack
 
 [dependencies]
 mtl = { path = "../mtl" }
+arani-core = { path = "../core" }
 anyhow.workspace = true
 half.workspace = true
 bytemuck.workspace = true

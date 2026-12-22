@@ -1,4 +1,4 @@
-"""Vendor MLX's 4-bit matmul kernels (MIT, Apple) into crates/muse/src/mlx/ as one Metal source.
+"""Vendor MLX's 4-bit matmul kernels (MIT, Apple) into crates/core/src/mlx/ as one Metal source.
 
 Metal's run-time compiler can't follow #include "...", so the headers the kernels need are inlined
 in dependency order, each once. Run with the Python that has mlx installed:
@@ -14,7 +14,7 @@ import mlx.core as mx
 PKG = pathlib.Path(mx.__file__).parent  # site-packages/mlx
 ROOT = PKG / "include"
 DIST = next(PKG.parent.glob(f"mlx-{mx.__version__}.dist-info"))
-OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/muse/src/mlx"
+OUT = pathlib.Path(__file__).resolve().parent.parent / "crates/core/src/mlx"
 K = "mlx/backend/metal/kernels/"
 ENTRIES = [K + "utils.h", K + "steel/gemm/gemm.h", K + "quantized_utils.h", K + "quantized.h"]
 

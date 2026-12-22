@@ -6,7 +6,7 @@
 use anyhow::Result;
 use mtl::{Arg, Batch, Buffer, Gpu, Pipeline};
 
-use crate::model::KvType;
+use crate::KvType;
 
 pub const SRC: &str = include_str!("attention.metal");
 /// v5 splits the keys until about this many threadgroups run, each with at least MIN_KEYS keys

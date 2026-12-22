@@ -12,13 +12,13 @@ use sha2::{Digest, Sha256};
 const KERNELS: &str = "54c43aa7ee54a386531172f2140bce92f587c95bc41a7d0f4c1eebf94e3fdf43";
 /// `shasum -a 256 crates/muse/src/drafter.metal`
 const DRAFTER: &str = "23399b17b4afa60a932f4278e7f5ecece39a12958f4d55b947297abd80bd90f8";
-/// `shasum -a 256 crates/muse/src/attention.metal`
+/// `shasum -a 256 crates/core/src/attention.metal`
 const ATTENTION: &str = "e2dafc1785ab9b7e268e3993a73a774c9abd3cb49021dfe5df39b215758fdfd8";
-/// `shasum -a 256 crates/muse/src/smallbatch.metal`
+/// `shasum -a 256 crates/core/src/smallbatch.metal`
 const SMALLBATCH: &str = "1dc9cc783fa87d1916371499682e77ede7b2b8128dcf250d2d24a414cf29db89";
-/// `cat crates/muse/src/mlx/quantized.metal crates/muse/src/qmv16.metal | shasum -a 256`
+/// `cat crates/core/src/mlx/quantized.metal crates/core/src/qmv16.metal | shasum -a 256`
 const QMV16: &str = "24a4f613597a7c80fb47bafa7248107e5adcfec8b9b97d1db7a7a92bf03358d2";
-/// `cat crates/muse/src/mlx/quantized.metal tail.metal | shasum -a 256`, where tail.metal holds the
+/// `cat crates/core/src/mlx/quantized.metal tail.metal | shasum -a 256`, where tail.metal holds the
 /// raw string literal of mlx.rs's SRC (after quantized.metal in its concat!) byte for byte: from
 /// the newline right after `r#"` up to and including the newline before `"#` (1,355 bytes, the
 /// MUSE_KERNEL macro and its instantiations)

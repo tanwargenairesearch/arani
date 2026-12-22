@@ -82,7 +82,7 @@ scripts/
   make_muse_reference.py   writes muse_reference.safetensors (needs the Python engine)
   make_drafter_fixture.py  writes tiny_int4/drafter (needs the Python engine)
   make_vision_fixture.py   writes vision/ (needs torch and transformers)
-  vendor_mlx.py            flattens MLX's 4-bit matmul kernels (from the installed wheel) into muse/src/mlx
+  vendor_mlx.py            flattens MLX's 4-bit matmul kernels (from the installed wheel) into core/src/mlx
 ```
 
 The fixtures derived from the model (`muse_reference.safetensors`, `chat_cases.json`, `vision/`)
@@ -463,7 +463,7 @@ reads against MLX's ~210, and our fp32 `qmm` about 5.2 TFLOPS against ~7. MLX's 
 licensed Metal source, so the engine now runs them directly:
 
 - `scripts/vendor_mlx.py` flattens the 17 headers of MLX 0.32.3's `quantized.h` (from the installed
-  wheel) into `crates/muse/src/mlx/quantized.metal`, next to MLX's license. The runtime compiler
+  wheel) into `crates/core/src/mlx/quantized.metal`, next to MLX's license. The runtime compiler
   can't follow `#include`s, so the file is one piece.
 - `mlx.rs` instantiates `affine_qmv`, `affine_qmv_fast` and `affine_qmm_t` for float32 activations
   and Meta's group of 256 (MLX's templates take 256 as they are).
@@ -829,5 +829,5 @@ exact.
 ## License
 
 Apache License 2.0 (LICENSE). The vendored MLX kernels are MIT-licensed, Copyright © 2023 Apple
-Inc. (`crates/muse/src/mlx/LICENSE`). NOTICE lists the third-party work this repository includes
+Inc. (`crates/core/src/mlx/LICENSE`). NOTICE lists the third-party work this repository includes
 or derives from.
