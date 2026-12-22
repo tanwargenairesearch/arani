@@ -278,6 +278,9 @@ pub struct Engine {
     pub min_snapshot: usize,
     /// today's date, YYYY-MM-DD, read when a session starts (tests set the clock)
     pub today: fn() -> String,
+    /// --date: the date every session renders, whatever the clock (None: today's when it starts),
+    /// so runs on either side of midnight send the same prompts
+    pub date: Option<String>,
     pub transcript: Transcript,
     /// false: every request is prefilled from token 0 (no session cache, snapshot or checkpoint)
     pub prefix_reuse: bool,
@@ -593,6 +596,72 @@ fn os_seed() -> Result<u64> {
     Ok(u64::from_le_bytes(b) >> 11)
 }
 
+/// SHA-256 of token ids, each as 4 little-endian bytes, in hex. The server renders the date and the
+/// template into a prompt, so the client's request bodies can't show whether two requests sent the
+/// model the same tokens; this can, and any other runtime's tokens can be hashed the same way.
+pub fn ids_sha256(ids: &[u32]) -> String {
+    sha256_hex(&ids.iter().flat_map(|t| t.to_le_bytes()).collect::<Vec<u8>>())
+}
+
+/// SHA-256 (FIPS 180-4), hex: the 40 lines a dependency would add to Cargo.lock.
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[4 * i], block[4 * i + 1], block[4 * i + 2], block[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+/// Whether `s` is a date as chat::today writes it: YYYY-MM-DD, month 01-12, day 01-31.
+pub fn is_date(s: &str) -> bool {
+    let num = |at: std::ops::Range<usize>| {
+        s.get(at).filter(|t| t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse::<u32>().ok())
+    };
+    s.len() == 10
+        && s.as_bytes()[4] == b'-'
+        && s.as_bytes()[7] == b'-'
+        && num(0..4).is_some()
+        && num(5..7).is_some_and(|m| (1..=12).contains(&m))
+        && num(8..10).is_some_and(|d| (1..=31).contains(&d))
+}
+
 /// A uniform in [0, 1) from xorshift64* (53 bits).
 fn uniform(state: &mut u64) -> f64 {
     *state ^= *state >> 12;
@@ -616,6 +685,7 @@ impl Engine {
             max_snapshot_bytes: MAX_SNAPSHOT_BYTES,
             min_snapshot: MIN_SNAPSHOT,
             today: chat::today,
+            date: None,
             transcript: Transcript::Own,
             prefix_reuse: true,
             check_reuse: false,
@@ -626,6 +696,11 @@ impl Engine {
             calls: 0,
             auto: 0,
         }
+    }
+
+    /// The date a new session renders: --date's, else today's.
+    fn date(&self) -> String {
+        self.date.clone().unwrap_or_else(self.today)
     }
 
     /// Makes `name` the most recently used session, creating it if needed; returns the session
@@ -656,7 +731,7 @@ impl Engine {
                 None => (self.muse.new_cache(self.max_context, self.kv), self.drafter.as_ref().map(Drafter::new_cache)),
             };
             let setup = Setup { tools: None, effort: DEFAULT_EFFORT.into() };
-            let date = (self.today)();
+            let date = self.date();
             let policy = SpecPolicy { adaptive: self.spec_adaptive, ..SpecPolicy::default() };
             self.sessions
                 .insert(name.into(), Session { cache, draft, messages: vec![], transcript: vec![], prompt_len: 0, setup, date, policy, last_used: 0 });
@@ -686,7 +761,7 @@ impl Engine {
             return Ok((name, "continues", None));
         }
         if !self.sessions.is_empty() {
-            let date = (self.today)();
+            let date = self.date();
             let ids = render_ids(&self.chat, &req.messages, &req.setup, Some(&date))?;
             let floor = system_len(&self.chat, &req.messages, &req.setup, Some(&date), &ids)?.unwrap_or(0) + ROUTE_MARGIN;
             let best = self
@@ -745,6 +820,7 @@ impl Engine {
         let follow = self.transcript == Transcript::Client;
         let reuse = self.prefix_reuse;
         let sess = &self.sessions[&name];
+        let rendered_date = sess.date.clone();
         let date = Some(sess.date.as_str());
         let (ids, start) =
             build_prompt(&self.chat, &sess.messages, &sess.transcript, sess.prompt_len, &sess.setup, &req.messages, &req.setup, date, follow)?;
@@ -1023,6 +1099,10 @@ impl Engine {
                 // (what the own-transcript rules decide, in either mode)
                 "prefix_reason": start.name(),
                 "system_tokens": system,
+                // the prompt's "Current date:" (the session's, see Engine::date) and the SHA-256 of its
+                // token ids (ids_sha256): two requests with equal hashes sent the model the same prompt
+                "date": rendered_date,
+                "prompt_sha256": ids_sha256(&ids),
                 "snapshot_restored": snap_len,
                 "snapshots_taken": points,
                 "snapshot_bytes": self.snapshots.iter().map(|(s, _)| s.bytes()).sum::<usize>(),
@@ -1563,6 +1643,100 @@ pub(crate) mod tests {
             text.split("Current date: ").nth(1).unwrap()[..10].to_string()
         };
         assert_eq!((date("s"), date("t")), ("2031-01-01".to_string(), "2031-01-02".to_string()));
+    }
+
+    #[test]
+    fn a_pinned_date_holds_for_every_session_whatever_the_clock() {
+        // a session opened after midnight renders the new day, which parts from the system block's
+        // snapshot at the date; with --date every session renders the pinned one, and starts from
+        // the whole block
+        for pin in [None, Some("2030-06-15")] {
+            let mut e = tiny();
+            e.date = pin.map(String::from);
+            let r1 = e.complete(&ask("a", &q("What is in a.py?"))).unwrap();
+            let block = timing(&r1, "system_tokens").as_u64().unwrap() as usize;
+            assert_eq!(timing(&r1, "snapshots_taken"), json!([block]));
+            e.today = || "2031-01-02".into();
+            let r2 = e.complete(&ask("b", &q("Which file is longest?"))).unwrap();
+            let r3 = e.complete(&ask("a", &q("And b.py?"))).unwrap();
+            assert_eq!(timing(&r2, "prefix_reason"), "new session");
+            let dates = [&r1, &r2, &r3].map(|r| timing(r, "date"));
+            let text = |s: &str| e.chat.decode(&e.sessions[s].transcript).unwrap();
+            let rendered = ["a", "b"].map(|s| text(s).split("Current date: ").nth(1).unwrap()[..10].to_string());
+            match pin {
+                Some(d) => {
+                    assert_eq!(dates, [json!(d), json!(d), json!(d)]);
+                    assert_eq!(rendered, [d, d]);
+                    assert_eq!(timing(&r2, "snapshot_restored"), json!(block));
+                    assert!(cached(&r2) >= block, "{} of the block's {block}", cached(&r2));
+                }
+                None => {
+                    // the session keeps its own date (a_session_keeps_its_date), and timings say so;
+                    // the new day parts from the snapshot early (here before what the tiny model's
+                    // rings can rewind to, so not even that much of it serves)
+                    assert_eq!(dates, [json!("2031-01-01"), json!("2031-01-02"), json!("2031-01-01")]);
+                    assert_eq!(rendered, ["2031-01-01", "2031-01-02"]);
+                    assert!(cached(&r2) < block, "{} of the block's {block}", cached(&r2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn with_a_pinned_date_a_request_finds_its_session_after_midnight() {
+        // the prefix route renders the request with the date its session would: an assistant
+        // prefill sent after the clock moved still goes to the session that holds its prompt
+        let mut e = tiny();
+        e.transcript = Transcript::Client;
+        e.date = Some("2030-06-15".into());
+        let ask = |m: &[Value]| {
+            let mut b = ask("", m);
+            b.as_object_mut().unwrap().remove("tools");
+            b
+        };
+        let files: Vec<String> = (0..16).map(|i| format!("f{i}.py")).collect();
+        let a1 = q(&format!("Which functions read files from the disk, line by line, in {}?", files.join(", ")));
+        let ra = e.complete(&ask(&a1)).unwrap();
+        e.complete(&ask(&q("Something else entirely."))).unwrap();
+        e.today = || "2031-01-02".into();
+        let again = [a1.clone(), vec![json!({"role": "assistant", "content": "Reading."})]].concat();
+        let r = e.complete(&ask(&again)).unwrap();
+        assert_eq!((timing(&r, "route"), timing(&r, "session")), (json!("prefix"), timing(&ra, "session")));
+    }
+
+    #[test]
+    fn the_prompt_hash_is_the_sha256_of_its_token_ids() {
+        // FIPS 180-4's vectors, and token ids' little-endian bytes as Python's hashlib hashes them
+        // (one block and sixty-three)
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let two_blocks = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(sha256_hex(two_blocks), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        assert_eq!(ids_sha256(&[7, 200_000]), "f44c7c808f8fbc1dacb11ab116a81e803cb9eb7cfe6f53c3f222ba25146396e1");
+        assert_eq!(ids_sha256(&(0..1000).collect::<Vec<u32>>()), "550625f47dc1b7d1d5bda267bc6e2baeeb0e700033b325e5d53ccd66267dd74e");
+        let body = ask("a", &q("What is in a.py?"));
+        let mut e = tiny();
+        let r = e.complete(&body).unwrap();
+        let n = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert_eq!(timing(&r, "prompt_sha256"), json!(ids_sha256(&e.sessions["a"].transcript[..n])));
+        // the same request in another engine: the same hash; a day later, another
+        let mut f = tiny();
+        assert_eq!(timing(&f.complete(&body).unwrap(), "prompt_sha256"), timing(&r, "prompt_sha256"));
+        f.today = || "2031-01-02".into();
+        let later = f.complete(&ask("b", &q("What is in a.py?"))).unwrap();
+        assert_eq!(later["usage"]["prompt_tokens"], r["usage"]["prompt_tokens"]);
+        assert_ne!(timing(&later, "prompt_sha256"), timing(&r, "prompt_sha256"));
+    }
+
+    #[test]
+    fn a_date_is_yyyy_mm_dd() {
+        for ok in ["2026-12-21", "2030-01-31", "1999-09-01"] {
+            assert!(is_date(ok), "{ok}");
+        }
+        let bad = ["2026-13-01", "2026-00-10", "2026-12-32", "2026-12-00", "2026-1-01", "21-12-2026", "2026-12-21x"];
+        for bad in bad.into_iter().chain(["2026/12/21", "20a6-12-21", "2026-12-é", ""]) {
+            assert!(!is_date(bad), "{bad}");
+        }
     }
 
     #[test]

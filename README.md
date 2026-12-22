@@ -301,7 +301,10 @@ changed, tools changed or effort changed.
 
 Prefix hygiene:
 - A session's prompts all carry the date it started, so its system block stays the same past
-  midnight.
+  midnight. A session opened after midnight renders the new day, which parts from snapshots taken
+  the day before at the day (token 39 of Muse's system block), and from another run's prompts.
+  `--date YYYY-MM-DD` pins one date for every session, for runs that must send the same prompts
+  whatever the clock; `timings.date` gives each prompt's.
 - A fresh prompt's system block (system message, tools, effort) is snapshotted where it ends, so
   later conversations with the same setup start from there, in any session. `--snapshots N` sets
   how many are kept (default 4; 0 turns them off), and `--snapshot-max-gib G` their size in all
@@ -343,6 +346,9 @@ Switches for experiments:
 Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
 llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
 `tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+`prompt_sha256` is the SHA-256 of the prompt's token ids, each as 4 little-endian bytes: equal
+hashes mean the model got the same prompt, which the clients' request bodies can't show (the server
+renders the template and the date into it), and another runtime's tokens hash the same way.
 `render_ms` is the CPU time from taking a request to starting its prefill: routing (and opening a
 session, if the request needs a new one), rendering and tokenizing the prompt, comparing it with
 the transcript, planning reuse. A `sample` profile put nearly all of it in allocating and zeroing
@@ -372,7 +378,7 @@ session's conversation stays as it was, and the reply is empty, with `timings.cl
 client and server has to close its own connection to the server when its client leaves, or the
 server never sees it.
 
-Tests (47, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (51, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -407,7 +413,14 @@ Tests (47, on the real tokenizer and a tiny model; each change has a planted bug
   in chunks gives one prefill's logits bit for bit, and its caches. Of 5 planted bugs, all 5 fail:
   no check between chunks, the left request recorded as a turn, no check per token, the
   drafter's tap dropped after the first chunk, and a handler that waits for the engine in a
-  detached task.
+  detached task;
+- with `--date`, every session renders the pinned date whatever the clock, a new session starts
+  from the whole system block's snapshot, and the prefix route finds a conversation's session
+  after midnight; without it, a session keeps its own date and timings say so; the prompt hash is
+  SHA-256 as FIPS 180-4 and Python's hashlib give it, and changes with the date; `--date` takes
+  only YYYY-MM-DD. Of 5 planted bugs, all 5 fail: a new session's date from the clock, the route's
+  render from the clock, the hash without the prompt's last token, any month taken, and timings
+  giving the engine's date rather than the session's.
 
 ## R7: muse-bench
 

@@ -5,7 +5,7 @@
 //!                 [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
 //!                 [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
 //!                 [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
-//!                 [--check-reuse] [--log FILE]
+//!                 [--check-reuse] [--date YYYY-MM-DD] [--log FILE]
 //!
 //! POST /v1/chat/completions takes OpenAI chat requests, tools and `stream` included, plus
 //! "session". POST /v1/messages takes Anthropic Messages requests (Claude Code's), streamed or not,
@@ -23,7 +23,8 @@
 //! conversation afresh. A request names its session ("session"), or the server picks one: the
 //! session it continues, else one that holds its start past the system block, else a new one in
 //! place of the least recently used (--sessions sets how many). A session's prompts all carry the
-//! date it started. A fresh prompt's system block (system message, tools, effort) is snapshotted
+//! date it started; --date pins one date for every session, so runs on either side of midnight send
+//! the same prompts. A fresh prompt's system block (system message, tools, effort) is snapshotted
 //! where it ends, so later conversations with the same setup start there, in any session;
 //! --snapshots sets how many are kept (0: none), --snapshot-max-gib their size in all. Every
 //! prompt's end is checkpointed, so a next prompt that leaves the reply out rewinds there.
@@ -35,15 +36,16 @@
 //! request's timings to FILE as JSON Lines.
 //!
 //! Responses carry "timings" (prefill and decode seconds and rates, the session and how it was
-//! picked, "prefix_reason": why the prompt did or didn't continue the transcript, and more) next to
-//! "usage" (with cached tokens); streams carry them on the last chunk or message_delta. One engine
-//! thread owns the GPU; requests queue for it (timings.queue_ms). With --draft (Meta's DFlash-2
-//! drafter, Muse-Glimmer-1.5-30B-INT4-assistant), requests decode speculatively, several tokens per
-//! forward: greedy ones give the same tokens, sampled ones the same distribution as plain sampling
+//! picked, "prefix_reason": why the prompt did or didn't continue the transcript, the prompt's date
+//! and "prompt_sha256", the SHA-256 of its token ids, and more) next to "usage" (with cached tokens);
+//! streams carry them on the last chunk or message_delta. One engine thread owns the GPU; requests
+//! queue for it (timings.queue_ms). With --draft (Meta's DFlash-2 drafter,
+//! Muse-Glimmer-1.5-30B-INT4-assistant), requests decode speculatively, several tokens per forward:
+//! greedy ones give the same tokens, sampled ones the same distribution as plain sampling
 //! (muse::spec::decode_each_sampled, which takes plain steps while drafting loses: --spec-policy
 //! adaptive; `always` drafts at every step, so a seeded sampled reply repeats exactly, its choices
-//! no longer depending on step times); "timings" then counts drafts made and accepted, and the steps
-//! that drafted or didn't.
+//! no longer depending on step times); "timings" then counts drafts made and accepted, and the
+//! steps that drafted or didn't.
 
 mod anthropic;
 mod engine;
@@ -99,6 +101,7 @@ struct Args {
     transcript: Transcript,
     prefix_reuse: bool,
     check_reuse: bool,
+    date: Option<String>,
     log: Option<PathBuf>,
 }
 
@@ -106,7 +109,7 @@ const USAGE: &str = "muse-server --model-dir DIR [--port 8080] [--max-context 65
             [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
             [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
             [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
-            [--check-reuse] [--log FILE]";
+            [--check-reuse] [--date YYYY-MM-DD] [--log FILE]";
 
 fn args() -> Result<Args> {
     let mut a = Args {
@@ -125,6 +128,7 @@ fn args() -> Result<Args> {
         transcript: Transcript::Own,
         prefix_reuse: true,
         check_reuse: false,
+        date: None,
         log: None,
     };
     let mut it = std::env::args().skip(1);
@@ -176,6 +180,13 @@ fn args() -> Result<Args> {
                 }
             }
             "--check-reuse" => a.check_reuse = true,
+            "--date" => {
+                let d = val()?;
+                if !engine::is_date(&d) {
+                    bail!("--date is YYYY-MM-DD, not {d}");
+                }
+                a.date = Some(d);
+            }
             "--log" => a.log = Some(PathBuf::from(val()?)),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -239,11 +250,13 @@ async fn main() -> Result<()> {
     eng.transcript = a.transcript;
     eng.prefix_reuse = a.prefix_reuse;
     eng.check_reuse = a.check_reuse;
+    eng.date = a.date.clone();
     eprintln!(
-        "transcript {}, prefix reuse {}{}",
+        "transcript {}, prefix reuse {}{}{}",
         a.transcript.name(),
         if a.prefix_reuse { "on" } else { "off" },
-        if a.check_reuse { ", checking every reuse against a full prefill" } else { "" }
+        if a.check_reuse { ", checking every reuse against a full prefill" } else { "" },
+        a.date.as_ref().map_or(String::new(), |d| format!(", every prompt dated {d}"))
     );
     let app = App {
         chat: Arc::clone(&eng.chat),
