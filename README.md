@@ -1,10 +1,46 @@
 # muse-rs
 
-A Rust inference engine for Muse Glimmer 1.5 on Apple GPUs, driving Metal directly, plus a Rust
-agent harness that benchmarks long-running agent sessions against it over HTTP.
+A Rust inference engine for Meta's Muse Glimmer 1.5 30B (INT4) on Apple GPUs, driving Metal
+directly. It comes with muse-server, which serves OpenAI chat and Anthropic Messages APIs, and
+muse-bench, an agent harness that benchmarks long-running agent sessions against any
+OpenAI-style server over HTTP.
 
-The Python engine in `../engine` (MLX) came first and stays the reference: every Rust stage is
-checked against what it computes.
+A Python engine on MLX came first and was the reference: every Rust stage was checked against
+what it computes. That engine is not part of this repository. Labels such as A8 or A12 below
+name its stages; R0-R8 are this engine's (see Status). The scripts that regenerate the test
+fixtures need it (see Layout); the committed fixtures don't.
+
+muse-rs is an independent project. It is not affiliated with or endorsed by Meta.
+
+## Requirements
+
+- **A Mac with Apple Silicon.** Developed and measured on an M4 Pro with 48 GB. Other chips are
+  untested.
+- **Memory.** The model's weights are 14.4 GB, and the optional drafter adds 1.75 GB. Serving
+  with the default two sessions takes about 17-20 GiB in all, depending on how much KV cache
+  they've written (see "Weights read in place"). Under 32 GB is untested.
+- **macOS with Xcode's Command Line Tools** (`xcode-select --install`) for the linker. The Metal
+  kernels compile from source when the engine starts, so Xcode itself isn't needed.
+- **Rust**, stable, from [rustup](https://rustup.rs).
+- **The Hugging Face CLI** (`hf`) to download the weights: `pip install -U huggingface_hub`.
+
+## Get the weights
+
+The weights are not in this repository. Meta publishes them on Hugging Face under the Apache 2.0
+License, and using them is also subject to the
+[Muse Glimmer Usage Policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md).
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --local-dir ~/models/Muse-Glimmer-1.5-30B-INT4
+# optional: the DFlash-2 drafter, for speculative decoding
+hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --local-dir ~/models/Muse-Glimmer-1.5-30B-INT4-assistant
+
+export MUSE_DIR=~/models/Muse-Glimmer-1.5-30B-INT4
+export DFLASH_DIR=~/models/Muse-Glimmer-1.5-30B-INT4-assistant
+```
+
+The tests and examples below read `MUSE_DIR` and `DFLASH_DIR`. Without `MUSE_DIR`, the tests that
+need Muse's tokenizer look for it in the Hugging Face cache, and skip if it isn't there.
 
 ## Why raw Metal
 
@@ -28,39 +64,56 @@ crates/
            the DFlash-2 drafter (drafter.rs, drafter.metal) and speculative decoding (spec.rs)
   chat/    the tokenizer and Meta's chat template (MiniJinja set up as transformers sets up Jinja2),
            and the agent's pieces: tool results, parsing turns and tool calls
-  server/  muse-server: an OpenAI-style chat API; sessions keep their cache and exact token transcript
+  server/  muse-server: OpenAI chat and Anthropic Messages APIs; sessions keep their cache and exact
+           token transcript
   bench/   muse-bench: the coding-agent harness and its benchmarks, against any OpenAI-style server
+  vision/  Muse's vision encoder as a CPU float32 reference, checked against transformers
 tests/fixtures/
   tiny_int4/         a tiny random Muse in Meta's INT4 layout + the Python engine's float32 outputs
   tiny_int4/drafter/ a tiny random DFlash-2 drafter for it + what the Python drafter computes
   chat_cases.json    conversations (tools, reasoning, tool results) with Python's text and token ids
+  muse_reference.safetensors  the Python engine's float32 logits and greedy tokens on real Muse
+  vision/            a synthetic image and the vision encoder's activations for it (transformers, CPU)
 scripts/
-  make_tiny_fixture.py     writes tiny_int4 (run from ../engine)
-  make_chat_fixture.py     writes chat_cases.json (run from ../engine)
-  make_muse_reference.py   the Python engine's float32 logits and greedy tokens on real Muse
-  make_drafter_fixture.py  writes tiny_int4/drafter (run from ../engine)
+  make_tiny_fixture.py     writes tiny_int4 (needs the Python engine, not included)
+  make_chat_fixture.py     writes chat_cases.json (needs the Python engine)
+  make_muse_reference.py   writes muse_reference.safetensors (needs the Python engine)
+  make_drafter_fixture.py  writes tiny_int4/drafter (needs the Python engine)
+  make_vision_fixture.py   writes vision/ (needs torch and transformers)
   vendor_mlx.py            flattens MLX's 4-bit matmul kernels (from the installed wheel) into muse/src/mlx
 ```
 
-## Run
+The fixtures derived from the model (`muse_reference.safetensors`, `chat_cases.json`, `vision/`)
+are computed values, not weights; NOTICE says where they come from.
+
+## Build and run
 
 ```bash
-cargo test --release            # tests that need Muse's tokenizer find it in the Hugging Face cache
-MUSE_DIR=~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4/snapshots/<rev> \
-DFLASH_DIR=~/.cache/huggingface/hub/models--meta-models--Muse-Glimmer-1.5-30B-INT4-assistant/snapshots/<rev> \
-  cargo test --release -p muse --test real -- --ignored --nocapture
+cargo build --release
+cargo test --release            # tiny-model and kernel tests; no weights needed beyond the tokenizer
+cargo test --release -p muse --test real -- --ignored --nocapture   # the real model (MUSE_DIR, DFLASH_DIR)
 cargo run --release -p muse --example speed -- $MUSE_DIR      # our matmul kernels against MLX's
 cargo run --release -p muse --example profile -- $MUSE_DIR    # a prefill chunk's GPU time by kernel
 cargo run --release -p muse --example matmul                  # 4-bit matmul TFLOPS, float32 vs 16-bit
 cargo run --release -p muse --example attention               # prefill attention: v5 vs the blocked kernel
 ```
 
-Serve Muse, then run the agent benchmarks against it (or against any OpenAI-style server: llama.cpp,
-vLLM, LM Studio, with `--url` and `--model`):
+Serve Muse on `http://127.0.0.1:8080` (local connections only), and send it a request:
 
 ```bash
 cargo run --release -p server -- --model-dir $MUSE_DIR --max-context 65536
 cargo run --release -p server -- --model-dir $MUSE_DIR --draft $DFLASH_DIR   # speculative decoding
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model": "muse", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+Then run the agent benchmarks against it, or against any OpenAI-style server (llama.cpp, vLLM,
+LM Studio, with `--url` and `--model`). `tasks` and `replay` work on a repository given with
+`--repo`; the built-in task questions are about the Python engine's repository, which isn't
+published, so on another repository use `replay` or `requests`:
+
+```bash
 cargo run --release -p bench -- tasks --json tasks.json
 cargo run --release -p bench -- replay --context 131072 --recall --json replay.json
 ```
@@ -480,7 +533,7 @@ Muse checks the drafts in one forward (`spec.rs`). What the engine needed:
 
 **Measured** (real Muse, M4 Pro, k = 7 with a block of 8, the Python engine's best configuration). Rust figures are per
 full step on the path the server uses (`examples/specstep` on the phase B baseline: bf16 KV, f16 prefill, 256 tokens,
-6 repeats over 2 runs, median; ranges in the parent project's `research/measurements/phase-b.md`):
+6 repeats over 2 runs, median):
 
 | | Rust | Python (A8) |
 |---|---|---|
@@ -652,8 +705,8 @@ What stays a copy: MLX's forms of the group parameters, computed at load (float3
 - Of 4 planted bugs (kernel arguments, CPU reads or `arg_at` ignoring a view's offset), all 4 fail
   the tests. `arg_at` is caught only by the `mtl` test, since no view goes through it yet.
 
-**On the real model.** The engine comparison's full muse run used a build with the mapped weights.
-The runs are in `research/comparison/runs/`:
+**On the real model.** A full benchmark run against llama.cpp used a build with the mapped
+weights:
 - the full run started 2026-12-20 14:34, binary sha256 `d9e378db…`, built 14:07;
 - since that build, only the load message and the `mtl` unit tests have changed.
 
@@ -671,8 +724,7 @@ llama.cpp's footprint on the same benchmark is 5.8 GiB.
 **What the footprint does and doesn't show.** A process's footprint counts only memory charged to
 that process. With the weights read in place, the mapped file pages are wired while the GPU works,
 and the system is charged for wired file pages, not the process. That Metal is what wires them is
-an inference (see "Idle against busy" below). The comparison session measured this during the full
-run:
+an inference (see "Idle against busy" below). Measured during the full run:
 - `vmmap` showed the 13.9 GB weight mapping as only 0.4 GB resident in the process;
 - the footprint was 5.6 GB.
 
@@ -695,8 +747,8 @@ What reading in place does buy:
 
 **System-wide.** The comparison also measured what a footprint leaves out. `vm_stat` gives wired +
 compressed + anonymous memory for the whole system; the harness samples it through a run, just
-before the server is stopped, and 5 s after it's gone. The run in `runs/muse_mem/` sent one
-8k-token request to the same binary, with the same settings:
+before the server is stopped, and 5 s after it's gone. One run sent one 8k-token request to the
+same binary, with the same settings:
 
 | | GiB |
 |---|---|
@@ -723,9 +775,9 @@ These are differences of system-wide counters, so other processes move them too:
 exit was 1.8 GiB below the level before start. Over the 5 s around exit the noise looks small,
 since the drop matches the footprint to 0.1 GiB.
 
-**Idle against busy.** The comparison later sampled `vm_stat` on a server with the drafter (build
+**Idle against busy.** A later run sampled `vm_stat` on a server with the drafter (build
 `e22a311d…`, `--draft`) for 5 minutes after its last request, every 10 s, and then every 3 s during
-the next task's requests (`research/comparison/runs/eval/muse-B/idle_mem.findings.md`):
+the next task's requests:
 
 | | wired GiB | file-backed GiB | server footprint GiB |
 |---|---|---|---|
@@ -745,8 +797,7 @@ the next task's requests (`research/comparison/runs/eval/muse-B/idle_mem.finding
   about 15 GiB of weights plus the footprint.
 
 llama.cpp maps its file too, so its figure also needs its file added (14.6 GiB of Q4_K GGUF).
-ollama loads without mapping, so its figure includes the weights. The comparison's write-up gives
-both parts for each engine.
+ollama loads without mapping, so its figure includes the weights.
 
 The same run passed `muse-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
 multi_turn_base tasks.
@@ -754,3 +805,9 @@ multi_turn_base tasks.
 Not yet repeated on the real model with this build: the logit check against Python
 (`real_muse_matches_python`). The task results say the weights read correctly, but that check is
 exact.
+
+## License
+
+Apache License 2.0 (LICENSE). The vendored MLX kernels are MIT-licensed, Copyright © 2023 Apple
+Inc. (`crates/muse/src/mlx/LICENSE`). NOTICE lists the third-party work this repository includes
+or derives from.
