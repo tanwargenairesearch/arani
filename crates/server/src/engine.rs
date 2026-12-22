@@ -1067,7 +1067,7 @@ impl Engine {
         });
         let call_errors: Vec<Value> =
             builder.calls.iter().filter_map(|c| c.error.as_ref().map(|e| json!({"name": c.name, "error": e}))).collect();
-        let reply = Reply {
+        let mut reply = Reply {
             n,
             reasoning: builder.reasoning.clone(),
             content: builder.content.clone(),
@@ -1138,6 +1138,9 @@ impl Engine {
                 "seed": seed,
             }),
         };
+        // calls whose tool the model wrote as its own namespace ("Bash.Bash"), resolved (set here:
+        // the literal above is at json!'s recursion limit)
+        reply.timings["tool_names_resolved"] = json!(builder.resolved);
         if !left {
             let sess = self.sessions.get_mut(&name).unwrap();
             sess.messages = req.messages.clone();

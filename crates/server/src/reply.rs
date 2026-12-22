@@ -12,7 +12,7 @@
 //! - tool calls: one per tool message, parsed when the message closes.
 
 use anyhow::{Context, Result};
-use chat::{parse_tool_call, Chat};
+use chat::{parse_tool_call_to, Chat};
 use serde_json::{json, Value};
 
 /// A piece of the reply, as it becomes known.
@@ -108,6 +108,8 @@ pub struct Builder<'a> {
     pub reasoning: String,
     pub content: String,
     pub calls: Vec<Call>,
+    /// calls whose tool the model named another way, resolved (chat::resolve_tool): {written, name}
+    pub resolved: Vec<Value>,
 }
 
 impl<'a> Builder<'a> {
@@ -136,6 +138,7 @@ impl<'a> Builder<'a> {
             reasoning: String::new(),
             content: String::new(),
             calls: vec![],
+            resolved: vec![],
         })
     }
 
@@ -242,8 +245,13 @@ impl<'a> Builder<'a> {
             let body = self.chat.decode(&self.body.ids)?;
             let index = self.calls.len();
             let id = format!("{}{index}", self.id_prefix);
-            let call = match parse_tool_call(&body, self.tools) {
-                Ok((name, arguments)) => Call { index, id, name, arguments, error: None },
+            let call = match parse_tool_call_to(&body, self.tools, Some(&self.to)) {
+                Ok((name, arguments, written)) => {
+                    if let Some(w) = written {
+                        self.resolved.push(json!({"written": w, "name": name}));
+                    }
+                    Call { index, id, name, arguments, error: None }
+                }
                 Err(e) => Call { index, id, name: self.to.clone(), arguments: json!({}), error: Some(e) },
             };
             self.calls.push(call.clone());
@@ -309,6 +317,7 @@ impl<'a> Builder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chat::parse_tool_call;
     use std::path::PathBuf;
 
     fn chat() -> Option<Chat> {
@@ -418,6 +427,40 @@ mod tests {
             let gen = turn(&c, &text);
             assert_eq!(build(&c, &gen, &t), by_messages(&c, &gen, &t), "{text}");
         }
+    }
+
+    #[test]
+    #[ignore = "needs Muse's tokenizer: MUSE_DIR or the Hugging Face cache"]
+    fn a_tool_written_as_its_own_namespace_is_called_with_its_arguments() {
+        // Interactive Claude Code sessions got `unknown tool "Bash.Bash"` with empty input, and the
+        // session's own transcript kept each such call, so the model went on writing them.
+        let c = chat().expect("needs Muse's tokenizer: MUSE_DIR or the Hugging Face cache");
+        let t = tools();
+        for (written, header) in [
+            ("read_file.read_file", "read_file"),
+            ("read_file.read_file", "read_file.read_file"),
+            ("functions.read_file", "read_file"),
+            ("read_file.r", "read_file"),
+        ] {
+            let body = CALL.replace("name=\"read_file\"", &format!("name=\"{written}\""));
+            let text = msg(header, &body, "<|eot|>").trim_start_matches("<|start|>assistant").to_string();
+            let mut b = Builder::new(&c, Some(&t), "call_".into()).unwrap();
+            for x in turn(&c, &text) {
+                b.push(x).unwrap();
+            }
+            b.finish().unwrap();
+            let call = &b.calls[0];
+            assert_eq!((call.name.as_str(), &call.arguments, &call.error), ("read_file", &json!({"path": "a.py", "start_line": 3}), &None), "{written}");
+            assert_eq!(b.resolved, [json!({"written": written, "name": "read_file"})]);
+        }
+        // a cut name whose recipient is another tool stays unknown
+        let body = CALL.replace("name=\"read_file\"", "name=\"read_file.r\"");
+        let text = msg("grep", &body, "<|eot|>").trim_start_matches("<|start|>assistant").to_string();
+        let mut b = Builder::new(&c, Some(&t), "call_".into()).unwrap();
+        for x in turn(&c, &text) {
+            b.push(x).unwrap();
+        }
+        assert_eq!((b.calls[0].error.as_deref(), b.resolved.len()), (Some("unknown tool \"read_file.r\""), 0));
     }
 
     #[test]

@@ -267,18 +267,54 @@ impl Chat {
 /// One <atem:function_calls> block -> (tool name, arguments). With the tool's JSON schema, a
 /// parameter whose type isn't string is parsed as JSON (the template writes true, null, 12, [..]).
 pub fn parse_tool_call(body: &str, tools: Option<&Value>) -> std::result::Result<(String, Value), String> {
+    parse_tool_call_to(body, tools, None).map(|(name, args, _)| (name, args))
+}
+
+/// The tool a call names, among `tools`: the name as written, else the one tool the model wrote
+/// as a namespace. The template's examples call namespaced tools as `namespace.function`, and with
+/// plain function tools the model sometimes writes `Bash.Bash` (or `functions.Bash`) for Bash, or
+/// a cut `ToolSearch.T`. The part after the last dot is taken when it names a tool; the part
+/// before the first dot only when the message's recipient (`to`, its header, read the same way)
+/// names that tool. A name whose parts name two tools, or that disagrees with its recipient, names
+/// none.
+pub fn resolve_tool<'t>(name: &str, tools: &'t Value, to: Option<&str>) -> Option<&'t str> {
+    let known = |n: &str| tools.as_array()?.iter().filter_map(|t| t["function"]["name"].as_str()).find(|k| *k == n);
+    if let Some(k) = known(name) {
+        return Some(k);
+    }
+    let ((namespace, _), (_, function)) = (name.split_once('.')?, name.rsplit_once('.')?);
+    let (by_function, by_namespace) = (known(function), known(namespace));
+    if by_function.is_some() && by_namespace.is_some() && by_function != by_namespace {
+        return None;
+    }
+    match (by_function, to.and_then(|t| resolve_tool(t, tools, None))) {
+        (Some(f), Some(header)) => (f == header).then_some(f),
+        (Some(f), None) => Some(f),
+        (None, Some(header)) => by_namespace.filter(|n| *n == header),
+        (None, None) => None,
+    }
+}
+
+/// parse_tool_call for a message addressed to `to`, the tool resolved as resolve_tool does; with
+/// the name the model wrote when it named the tool another way.
+pub fn parse_tool_call_to(body: &str, tools: Option<&Value>, to: Option<&str>) -> std::result::Result<(String, Value, Option<String>), String> {
     let inv = body.find("<atem:invoke name=\"").ok_or("no <atem:invoke> block: call a tool as the examples in the system prompt show")?;
     let rest = &body[inv + 19..];
     let q = rest.find('"').ok_or("unterminated tool name")?;
-    let name = unescape_attr(&rest[..q]);
+    let written = unescape_attr(&rest[..q]);
     let end = rest.find("</atem:invoke>").ok_or("no </atem:invoke>")?;
     let inner = &rest[q..end];
+    let (name, written) = match tools {
+        None => (written, None),
+        Some(t) => match resolve_tool(&written, t, to) {
+            Some(k) if k == written => (written, None),
+            Some(k) => (k.to_string(), Some(written)),
+            None => return Err(format!("unknown tool {written:?}")),
+        },
+    };
     let schema = tools.and_then(|t| {
         t.as_array()?.iter().find(|x| x["function"]["name"].as_str() == Some(name.as_str())).map(|x| &x["function"]["parameters"])
     });
-    if tools.is_some() && schema.is_none() {
-        return Err(format!("unknown tool {name:?}"));
-    }
     let mut args = serde_json::Map::new();
     let mut at = 0;
     while let Some(p) = inner[at..].find("<atem:parameter name=\"") {
@@ -308,7 +344,7 @@ pub fn parse_tool_call(body: &str, tools: Option<&Value>) -> std::result::Result
             return Err(format!("{name}: missing required parameter(s) {}", missing.join(", ")));
         }
     }
-    Ok((name, Value::Object(args)))
+    Ok((name, Value::Object(args), written))
 }
 
 fn unescape_attr(s: &str) -> String {

@@ -350,6 +350,10 @@ Switches for experiments:
 Responses carry `usage` (with `cached_tokens`; Anthropic's `cache_read_input_tokens`) and
 llama.cpp-style `timings`: prefill and decode milliseconds and rates, queue time, KV bytes, and
 `tool_call_errors`. Tool calls the model wrote badly come back with an `x_error` explaining why.
+A call whose tool the model wrote as a namespace (`Bash.Bash`, `functions.Bash`, or a cut
+`ToolSearch.T` addressed to ToolSearch) is made to that one tool, and `tool_names_resolved` lists
+what it wrote: the template's examples show namespaced tools as `namespace.function`. A name whose
+parts name two tools, or that disagrees with the message's recipient, stays an error.
 `prompt_sha256` is the SHA-256 of the prompt's token ids, each as 4 little-endian bytes: equal
 hashes mean the model got the same prompt, which the clients' request bodies can't show (the server
 renders the template and the date into it), and another runtime's tokens hash the same way.

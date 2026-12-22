@@ -3,7 +3,7 @@
 
 mod template;
 
-use chat::{parse_tool_call, tool_result_text, Chat, Render, NEXT_ASSISTANT};
+use chat::{parse_tool_call, parse_tool_call_to, resolve_tool, tool_result_text, Chat, Render, NEXT_ASSISTANT};
 use serde_json::{json, Value};
 
 fn chat() -> Option<Chat> {
@@ -62,6 +62,47 @@ fn a_cut_off_message_is_incomplete() {
     let m = c.parse_messages(&ids).unwrap();
     assert_eq!((m[0].recipient.as_str(), m[0].body.as_str(), m[0].complete), ("self", "Thinking", true));
     assert_eq!((m[1].recipient.as_str(), m[1].body.as_str(), m[1].complete), ("user", "The ans", false));
+}
+
+#[test]
+fn a_tool_written_as_its_own_namespace_resolves() {
+    // The template's examples call namespaced tools as `namespace.function`; with plain function
+    // tools the model sometimes writes a tool as its own namespace, or cuts the function part.
+    let t = tools();
+    for (written, to, want) in [
+        ("read_file", Some("read_file"), Some("read_file")),
+        ("read_file.read_file", Some("read_file"), Some("read_file")),
+        ("functions.read_file", Some("read_file"), Some("read_file")),
+        ("read_file.read_file", None, Some("read_file")),
+        ("functions.read_file", Some("functions"), Some("read_file")),
+        // the recipient read the same way
+        ("read_file.read_file", Some("read_file.read_file"), Some("read_file")),
+        // the namespace part only with the recipient naming the same tool
+        ("read_file.r", Some("read_file"), Some("read_file")),
+        ("read_file.r", Some("read_file.read_file"), Some("read_file")),
+        ("read_file.r", None, None),
+        ("read_file.r", Some("grep"), None),
+        ("read_file.r", Some("read_file.r"), None),
+        // two tools named: no guess between them
+        ("grep.read_file", Some("read_file"), None),
+        ("grep.read_file", Some("grep"), None),
+        ("grep.read_file", None, None),
+        // a recipient that names another tool
+        ("read_file.read_file", Some("grep"), None),
+        // nothing declared
+        ("other.thing", Some("read_file"), None),
+        ("read", Some("read_file"), None),
+        ("read_file.", Some("grep"), None),
+    ] {
+        assert_eq!(resolve_tool(written, &t, to), want, "{written} to {to:?}");
+    }
+    let call = |name: &str| format!("<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"path\">a.py</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    // the arguments come through, with the name the model wrote; an exact name is no resolution
+    assert_eq!(parse_tool_call_to(&call("read_file.read_file"), Some(&t), Some("read_file")).unwrap(),
+               ("read_file".into(), json!({"path": "a.py"}), Some("read_file.read_file".into())));
+    assert_eq!(parse_tool_call_to(&call("read_file"), Some(&t), Some("read_file")).unwrap().2, None);
+    let e = parse_tool_call_to(&call("read_file.r"), Some(&t), None).unwrap_err();
+    assert!(e.contains("unknown tool \"read_file.r\""), "{e}");
 }
 
 #[test]
