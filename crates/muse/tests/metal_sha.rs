@@ -1,7 +1,7 @@
-//! Muse's Metal sources stay byte-identical (PLAN Part II 4.2, Rule 1): the SHA-256 of every source
-//! string a Muse or drafter pipeline compiles from, exactly as compiled (a concat! of files and
-//! literals hashed whole). A change to a kernel source fails here by name; a new kernel goes into a
-//! new source string, so these don't move.
+//! Muse's Metal sources stay byte-identical while other models join the workspace: the SHA-256 of
+//! every source string a Muse or drafter pipeline compiles from, exactly as compiled (a concat! of
+//! files and literals hashed whole). A change to a kernel source fails here by name; a new kernel
+//! goes into a new source string, so these don't move.
 //!
 //! Each expected hash was computed with `shasum -a 256` over the same bytes in the same order, from
 //! the repository root.
