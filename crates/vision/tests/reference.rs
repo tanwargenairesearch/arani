@@ -8,7 +8,9 @@
 //!     cargo test --release -p vision --test reference -- --include-ignored --test-threads 1
 //!
 //! Shard 4 is $MUSE_VISION_SHARD, else $MUSE_DIR/model-00004-of-00004.safetensors, else the Hugging
-//! Face cache's snapshot at the fixtures' revision. Tests that need it print why and pass without it.
+//! Face cache's snapshot at the fixtures' revision. The default tests that need it print why and pass
+//! without it. The ignored B and C tests fail without their large/ fixture or without shard 4: a run
+//! that asks for them and lacks their input must not pass.
 //!
 //! Tolerances (the manifest records none, so these are proposed). The measure is the script's own
 //! rel_err: max |got - want| over the tensor / max |want|.
@@ -344,18 +346,13 @@ fn image_a_matches_the_reference() {
 }
 
 /// B and C: the fixtures in large/ are gitignored; make them with scripts/make_vision_fixture.py.
+/// Both tests are ignored, so they panic rather than skip when an input is missing.
 fn large_image(label: &str, file: &str) {
     let path = fixtures().join("large").join(file);
-    if !path.is_file() {
-        eprintln!("{label}: {} isn't there (gitignored, written by scripts/make_vision_fixture.py): skipped", path.display());
-        return;
-    }
+    assert!(path.is_file(), "{label}: {} isn't there (gitignored, written by scripts/make_vision_fixture.py)", path.display());
     let fx = Checkpoint::open_file(&path).unwrap();
     let grid = check_pixels_and_geometry(label, &fx);
-    let Some(w) = weights() else {
-        eprintln!("{label}: encoder comparison skipped: needs checkpoint shard 4");
-        return;
-    };
+    let w = weights().unwrap_or_else(|| panic!("{label}: needs checkpoint shard 4 (set MUSE_VISION_SHARD or MUSE_DIR)"));
     check_stages(label, &fx, grid, w);
 }
 
