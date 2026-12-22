@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use anyhow::Result;
 use mtl::{Arg, Batch, Gpu, Pipeline};
 
-const SRC: &str = include_str!("smallbatch.metal");
+pub const SRC: &str = include_str!("smallbatch.metal");
 /// (MT, NSG, TN) of each kernel, the Python engine's choices
 const KPERM: (usize, usize, usize) = (1, 4, 1);
 const PLAIN: (usize, usize, usize) = (2, 2, 2);

@@ -12,7 +12,7 @@
 use anyhow::Result;
 use mtl::{Arg, Batch, Gpu, Pipeline};
 
-const SRC: &str = concat!(
+pub const SRC: &str = concat!(
     include_str!("mlx/quantized.metal"),
     r#"
 #define MUSE_KERNEL(name, func, ...) \

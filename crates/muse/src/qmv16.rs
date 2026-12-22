@@ -15,7 +15,7 @@ use mtl::{Arg, Batch, Gpu, Pipeline};
 use crate::mlx::GROUP;
 use crate::smallbatch::Mat;
 
-const SRC: &str = concat!(include_str!("mlx/quantized.metal"), include_str!("qmv16.metal"));
+pub const SRC: &str = concat!(include_str!("mlx/quantized.metal"), include_str!("qmv16.metal"));
 
 /// Rows of W per threadgroup: 2 SIMD groups of 4 rows (MLX's qmv launch).
 const ROWS: usize = 8;
