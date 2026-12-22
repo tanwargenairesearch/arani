@@ -1,14 +1,18 @@
-//! Arani's shared engine core: what more than one model's engine uses. MLX's 4-bit matmul kernels
-//! (mlx.rs, vendored) and their port to half group parameters (qmv16.rs), the small-batch 4-bit
-//! matmuls (smallbatch.rs), attention over a ring-buffer KV cache (attention.rs), safetensors
-//! read through mmap (checkpoint.rs), and the KV cache's storage type. Each kernel source string
-//! here is compiled as it is: a new instantiation goes into a new string.
+//! Arani's shared engine core: what more than one model's engine uses. The traits a model, its
+//! sequence state and its drafter implement (model.rs); MLX's 4-bit matmul kernels (mlx.rs,
+//! vendored) and their port to half group parameters (qmv16.rs), the small-batch 4-bit matmuls
+//! (smallbatch.rs), attention over a ring-buffer KV cache (attention.rs), safetensors read
+//! through mmap (checkpoint.rs), and the KV cache's storage type. Each kernel source string here
+//! is compiled as it is: a new instantiation goes into a new string.
 
 pub mod attention;
 pub mod checkpoint;
 pub mod mlx;
+pub mod model;
 pub mod qmv16;
 pub mod smallbatch;
+
+pub use model::{DraftState, Drafter, Model, SeqState, Tap};
 
 /// How the KV cache stores keys and values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

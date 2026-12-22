@@ -391,22 +391,11 @@ pub struct Muse {
     pub(crate) lm_head: Q4,
 }
 
-/// Something that reads Muse's hidden states while a forward runs: the DFlash drafter's context
-/// (drafter.rs). Per chunk, Muse copies the outputs of `layers()` side by side into `buffer()`
-/// rows, lets the tap encode its own work on them into the chunk's command buffer, and reports
-/// when the chunk ran.
-pub trait Tap {
-    fn layers(&self) -> &[usize];
-    /// at least CHUNK x layers().len() x hidden floats
-    fn buffer(&self) -> &Buffer<f32>;
-    /// whether it reads the chunk of t tokens at positions pos0 ..
-    fn wants(&self, pos0: usize, t: usize) -> bool;
-    fn encode(&mut self, muse: &Muse, b: &mut Batch, pos0: usize, t: usize);
-    /// the chunk `ids` at pos0 .. ran; `read`: wants() said yes
-    fn ran(&mut self, pos0: usize, ids: &[u32], read: bool);
-    /// the cache now holds `prefix` and the next forward continues it (Muse::prefill_tap)
-    fn rewind(&mut self, prefix: &[u32]);
-}
+// Something that reads Muse's hidden states while a forward runs (the DFlash drafter's context,
+// drafter.rs) is a Tap<Muse>, arani_core's: per chunk, Muse copies the outputs of `layers()` side
+// by side into `buffer()` rows (at least CHUNK x layers().len() x hidden floats), lets the tap
+// encode its own work on them into the chunk's command buffer, and reports when the chunk ran.
+pub use arani_core::Tap;
 
 /// One forward's activations, for T tokens.
 struct Scratch {
@@ -558,7 +547,7 @@ impl Muse {
     }
 
     /// prefill, with a tap reading the hidden states of the tokens it runs.
-    pub fn prefill_tap(&self, cache: &mut Cache, ids: &[u32], mut tap: Option<&mut dyn Tap>) -> Result<(Vec<f32>, usize)> {
+    pub fn prefill_tap(&self, cache: &mut Cache, ids: &[u32], mut tap: Option<&mut dyn Tap<Muse>>) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             bail!("an empty prompt");
         }
@@ -716,7 +705,7 @@ impl Muse {
     }
 
     /// forward, with a tap reading the hidden states.
-    pub fn forward_tap(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap>) -> Result<Vec<f32>> {
+    pub fn forward_tap(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap<Muse>>) -> Result<Vec<f32>> {
         if ids.is_empty() || cache.len() + ids.len() > cache.max_len {
             bail!("{} tokens don't fit: the cache holds {} of {}", ids.len(), cache.len(), cache.max_len);
         }
@@ -733,7 +722,7 @@ impl Muse {
         Ok(out)
     }
 
-    fn forward_chunk(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap>) -> Result<Vec<f32>> {
+    fn forward_chunk(&self, ids: &[u32], cache: &mut Cache, all: bool, mut tap: Option<&mut dyn Tap<Muse>>) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let t = ids.len();
         let (hid, inter, d) = (c.hidden_size, c.intermediate_size, c.head_dim);
@@ -901,10 +890,10 @@ pub(crate) fn profile_cut(
 }
 
 /// The tap for one more call, keeping it for the next.
-fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap>) -> Option<&'s mut dyn Tap> {
+fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap<Muse>>) -> Option<&'s mut dyn Tap<Muse>> {
     match tap {
         Some(t) => {
-            let t: &'s mut dyn Tap = &mut **t;
+            let t: &'s mut dyn Tap<Muse> = &mut **t;
             Some(t)
         }
         None => None,
@@ -933,4 +922,81 @@ pub fn argmax(x: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+/// Muse's cache as arani_core's sequence state: each method is Cache's own, and `commit` is
+/// `truncate` (a speculative step writes at most a chunk past what it keeps).
+impl arani_core::SeqState for Cache {
+    type Snap = Snapshot;
+
+    fn len(&self) -> usize {
+        Cache::len(self)
+    }
+    fn max_len(&self) -> usize {
+        self.max_len
+    }
+    fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+    fn bytes(&self) -> usize {
+        Cache::bytes(self)
+    }
+    fn checkpoint(&mut self) {
+        Cache::checkpoint(self)
+    }
+    fn commit(&mut self, keep: usize) {
+        self.truncate(keep)
+    }
+    fn snapshot(&self) -> Snapshot {
+        Cache::snapshot(self)
+    }
+    fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        Cache::restore(self, s)
+    }
+}
+
+/// Muse as arani_core's model: each method calls Muse's own (prefill is prefill_tap, forward is
+/// forward_tap), so the code path is the same.
+impl arani_core::Model for Muse {
+    type State = Cache;
+
+    fn name(&self) -> &str {
+        "muse"
+    }
+    fn vocab(&self) -> usize {
+        self.cfg.vocab_size
+    }
+    fn eos(&self) -> &[u32] {
+        &self.cfg.eos_token_ids
+    }
+    fn chunk(&self) -> usize {
+        self.chunk
+    }
+    fn new_state(&self, max_len: usize, kv: KvType) -> Cache {
+        self.new_cache(max_len, kv)
+    }
+    fn reusable(&self, st: &Cache, ids: &[u32]) -> usize {
+        Muse::reusable(self, st, ids)
+    }
+    fn reusable_from(&self, s: &Snapshot, ids: &[u32]) -> usize {
+        Muse::reusable_from(self, s, ids)
+    }
+    fn prefill(&self, st: &mut Cache, ids: &[u32], tap: Option<&mut dyn Tap<Muse>>) -> Result<(Vec<f32>, usize)> {
+        self.prefill_tap(st, ids, tap)
+    }
+    fn forward(&self, ids: &[u32], st: &mut Cache, all: bool, tap: Option<&mut dyn Tap<Muse>>) -> Result<Vec<f32>> {
+        self.forward_tap(ids, st, all, tap)
+    }
+    fn gpu_seconds(&self) -> f64 {
+        Muse::gpu_seconds(self)
+    }
+    fn weight_bytes(&self) -> usize {
+        Muse::weight_bytes(self)
+    }
+    fn mapped_bytes(&self) -> usize {
+        Muse::mapped_bytes(self)
+    }
+    fn derived_bytes(&self) -> usize {
+        Muse::derived_bytes(self)
+    }
 }

@@ -66,7 +66,7 @@ struct KeepAll {
     rows: Vec<f32>,
 }
 
-impl Tap for KeepAll {
+impl Tap<Muse> for KeepAll {
     fn layers(&self) -> &[usize] {
         &self.layers
     }

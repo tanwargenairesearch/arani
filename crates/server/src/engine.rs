@@ -63,7 +63,7 @@ fn prefill_chunks(
     muse: &Muse,
     cache: &mut Cache,
     ids: &[u32],
-    mut tap: Option<&mut dyn Tap>,
+    mut tap: Option<&mut dyn Tap<Muse>>,
     go: &mut dyn FnMut() -> bool,
 ) -> Result<Option<(Vec<f32>, usize)>> {
     if !go() {
@@ -82,10 +82,10 @@ fn prefill_chunks(
 }
 
 /// A shorter borrow of an optional tap, for one call (as muse's own, which is private).
-fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap>) -> Option<&'s mut dyn Tap> {
+fn reborrow<'s>(tap: &'s mut Option<&mut dyn Tap<Muse>>) -> Option<&'s mut dyn Tap<Muse>> {
     match tap {
         Some(t) => {
-            let t: &'s mut dyn Tap = &mut **t;
+            let t: &'s mut dyn Tap<Muse> = &mut **t;
             Some(t)
         }
         None => None,
@@ -894,7 +894,7 @@ impl Engine {
         let mut go = || !std::mem::replace(&mut ran, true) || here();
         for p in points.iter().copied().chain([ids.len()]) {
             let mut tap = drafter.zip(sess.draft.as_mut()).map(|(d, dc)| d.context(dc, from));
-            let Some((l, r)) = prefill_chunks(muse, &mut sess.cache, &ids[..p], tap.as_mut().map(|t| t as &mut dyn Tap), &mut go)? else {
+            let Some((l, r)) = prefill_chunks(muse, &mut sess.cache, &ids[..p], tap.as_mut().map(|t| t as &mut dyn Tap<Muse>), &mut go)? else {
                 left = true;
                 break;
             };
@@ -1014,7 +1014,7 @@ impl Engine {
                         break;
                     }
                     let mut tap = d.zip(dc.as_deref_mut()).map(|(d, dc)| d.context(dc, 0));
-                    logits = muse.forward_tap(&[tok], &mut sess.cache, false, tap.as_mut().map(|t| t as &mut dyn Tap))?;
+                    logits = muse.forward_tap(&[tok], &mut sess.cache, false, tap.as_mut().map(|t| t as &mut dyn Tap<Muse>))?;
                     if scratch.is_some() && kept.len() < CHECK_ROWS {
                         kept.push(logits.clone());
                     }
@@ -2101,9 +2101,9 @@ pub(crate) mod tests {
             for ids in [&a, &b, &c] {
                 let mut tap = d.context(&mut dc, ids.len().saturating_sub(d.cfg.sliding_window));
                 let (l, kept) = if chunked {
-                    prefill_chunks(m, &mut cache, ids, Some(&mut tap as &mut dyn Tap), &mut || true).unwrap().unwrap()
+                    prefill_chunks(m, &mut cache, ids, Some(&mut tap as &mut dyn Tap<Muse>), &mut || true).unwrap().unwrap()
                 } else {
-                    m.prefill_tap(&mut cache, ids, Some(&mut tap as &mut dyn Tap)).unwrap()
+                    m.prefill_tap(&mut cache, ids, Some(&mut tap as &mut dyn Tap<Muse>)).unwrap()
                 };
                 drop(tap);
                 let bits: Vec<u32> = l.iter().map(|x| x.to_bits()).collect();

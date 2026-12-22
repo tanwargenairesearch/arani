@@ -119,14 +119,14 @@ fn main() -> Result<()> {
                 donor.resize(DONOR.max(donor.len()), pad);
                 ensure!(common(&donor, &ids) == k, "the donor for cut {k} shares {}", common(&donor, &ids));
                 let mut tap = d.context(&mut dc, 0);
-                muse.prefill_tap(&mut cache, &donor, Some(&mut tap as &mut dyn Tap))?;
+                muse.prefill_tap(&mut cache, &donor, Some(&mut tap as &mut dyn Tap<Muse>))?;
                 drop(tap);
                 // a session restored from a snapshot starts with an empty drafter context (the
                 // evicted session's, emptied): the drafter sees the prompt from the cut on
                 dc.truncate(0);
             }
             let mut tap = d.context(&mut dc, ids.len().saturating_sub(d.cfg.sliding_window));
-            let (logits, kept) = muse.prefill_tap(&mut cache, &ids, Some(&mut tap as &mut dyn Tap))?;
+            let (logits, kept) = muse.prefill_tap(&mut cache, &ids, Some(&mut tap as &mut dyn Tap<Muse>))?;
             drop(tap);
             ensure!(kept == k, "cut {k}: the cache kept {kept}");
             let (top, margin) = top2(&logits);

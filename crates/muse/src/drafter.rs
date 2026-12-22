@@ -21,7 +21,7 @@ use mtl::{Arg, Batch, Buffer, Gpu, Pipeline};
 use serde_json::Value;
 
 use crate::checkpoint::Checkpoint;
-use crate::model::{kernel_defines, profile_cut, Muse, Tap, Q4, SRC};
+use crate::model::{kernel_defines, profile_cut, Cache, Muse, Tap, Q4, SRC};
 
 /// The drafter's own kernels (drafter.metal); tests and examples build them with its defines.
 pub const DSRC: &str = include_str!("drafter.metal");
@@ -317,7 +317,7 @@ pub struct Context<'a> {
     scratch: Option<ContextScratch>,
 }
 
-impl Tap for Context<'_> {
+impl Tap<Muse> for Context<'_> {
     fn layers(&self) -> &[usize] {
         &self.drafter.cfg.target_layers
     }
@@ -760,6 +760,55 @@ impl Drafter {
             prev = d;
         }
         Ok(out)
+    }
+}
+
+/// The drafter's context as arani_core's draft state: `reset` forgets every position.
+impl arani_core::DraftState for DraftCache {
+    fn len(&self) -> usize {
+        DraftCache::len(self)
+    }
+    fn bytes(&self) -> usize {
+        DraftCache::bytes(self)
+    }
+    fn reset(&mut self) {
+        self.truncate(0)
+    }
+}
+
+/// The DFlash drafter as arani_core's drafter for Muse: each method calls the drafter's own, and
+/// `commit` is the truncate the speculative loop always did. Its block's rows bound the drafts.
+impl arani_core::Drafter<Muse> for Drafter {
+    type State = DraftCache;
+    type Context<'a> = Context<'a> where Self: 'a;
+
+    fn new_state(&self) -> DraftCache {
+        self.new_cache()
+    }
+    fn context<'a>(&'a self, st: &'a mut DraftCache, from: usize) -> Context<'a> {
+        Drafter::context(self, st, from)
+    }
+    fn context_window(&self) -> usize {
+        self.cfg.sliding_window
+    }
+    fn propose(&self, m: &Muse, _target: &Cache, st: &mut DraftCache, anchor: u32, pos: usize, k: usize) -> Result<Vec<u32>> {
+        Drafter::propose(self, m, st, anchor, pos, k)
+    }
+    fn commit(&self, _m: &Muse, _target: &Cache, st: &mut DraftCache, keep: usize, _next: u32) -> Result<()> {
+        st.truncate(keep);
+        Ok(())
+    }
+    fn max_drafts(&self) -> usize {
+        self.block - 1
+    }
+    fn gpu_seconds(&self) -> f64 {
+        Drafter::gpu_seconds(self)
+    }
+    fn weight_bytes(&self) -> usize {
+        Drafter::weight_bytes(self)
+    }
+    fn mapped_bytes(&self) -> usize {
+        Drafter::mapped_bytes(self)
     }
 }
 
