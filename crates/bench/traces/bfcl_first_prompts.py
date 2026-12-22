@@ -1,7 +1,7 @@
 """Writes bfcl_first_prompts.jsonl: the first request of each of the 30 BFCL v4 multi_turn_base
-conversations that the engine comparison ran on 2026-12-20, in run order, as muse-server received
+conversations that the engine comparison ran on 2026-12-20, in run order, as arani-server received
 them (tools from BFCL's function docs, cast to JSON Schema types the way BFCL's OpenAI handler
-does). Each conversation gets a session of its own, as muse-bench gives each task one, and decodes
+does). Each conversation gets a session of its own, as arani-bench gives each task one, and decodes
 a single token: the replay measures how much of each first prompt the server can reuse, and how
 long the rest takes to prefill.
 

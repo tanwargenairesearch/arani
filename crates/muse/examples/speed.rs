@@ -5,9 +5,9 @@
 //!
 //! Decode and long-context prefill fake the cache's length (zeros as K/V): attention's work
 //! depends only on how many keys there are, and this avoids prefilling 128k tokens first.
-//! MUSE_FUSE_NORMS=0 turns off Muse::fuse_norms; MUSE_QMV16=0 turns off Muse::qmv16.
-//! MUSE_QMM_TILE=rows|32x32|64x32|32x64|64x64 sets Muse::qmm_tile, the 16-bit prefill matmuls'
-//! tile (default rows: Muse's table by row count, item 8c). MUSE_SPEED_ONLY=prefill16 runs only
+//! ARANI_FUSE_NORMS=0 turns off Muse::fuse_norms; ARANI_QMV16=0 turns off Muse::qmv16.
+//! ARANI_QMM_TILE=rows|32x32|64x32|32x64|64x64 sets Muse::qmm_tile, the 16-bit prefill matmuls'
+//! tile (default rows: Muse's table by row count, item 8c). ARANI_SPEED_ONLY=prefill16 runs only
 //! the "mlx f16" path's prefill rows (2048 from an empty cache, and the chunk at each context): no
 //! decode, no float32 prefill paths.
 
@@ -34,15 +34,15 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(vec![1024, 16384, 65536, 131072]);
     let t0 = Instant::now();
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
-    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    m.qmv16 = std::env::var("MUSE_QMV16").map_or(true, |v| v != "0");
-    if let Ok(v) = std::env::var("MUSE_QMM_TILE") {
-        m.qmm_tile = TileChoice::parse(&v).ok_or_else(|| anyhow::anyhow!("MUSE_QMM_TILE={v}: want rows, 32x32, 64x32, 32x64 or 64x64"))?;
+    m.fuse_norms = muse::env::var("ARANI_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.qmv16 = muse::env::var("ARANI_QMV16").map_or(true, |v| v != "0");
+    if let Ok(v) = muse::env::var("ARANI_QMM_TILE") {
+        m.qmm_tile = TileChoice::parse(&v).ok_or_else(|| anyhow::anyhow!("ARANI_QMM_TILE={v}: want rows, 32x32, 64x32, 32x64 or 64x64"))?;
     }
-    let prefill16_only = match std::env::var("MUSE_SPEED_ONLY").as_deref() {
+    let prefill16_only = match muse::env::var("ARANI_SPEED_ONLY").as_deref() {
         Err(_) | Ok("") => false,
         Ok("prefill16") => true,
-        Ok(v) => anyhow::bail!("MUSE_SPEED_ONLY={v}: want prefill16 or unset"),
+        Ok(v) => anyhow::bail!("ARANI_SPEED_ONLY={v}: want prefill16 or unset"),
     };
     println!(
         "fuse_norms {}, qmv16 {}, qmm_tile {}, speed_only {}",

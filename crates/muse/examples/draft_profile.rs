@@ -24,8 +24,8 @@
 //! it (zeros as K/V, as in examples/profile.rs), then Muse runs the window's tokens (synthetic
 //! ids) with the drafter reading them, as spec::generate's prefill reads a long prompt's last
 //! window. A context under the window is prefilled whole.
-//! MUSE_FUSE_QKVG=0, MUSE_FUSE_NORMS=0 and MUSE_SBMM_F16=0 as in examples/spec_sampling.rs.
-//! MUSE_ATTN_SPLIT=0 runs the drafter's attention as dattn rather than dattn_split
+//! ARANI_FUSE_QKVG=0, ARANI_FUSE_NORMS=0 and ARANI_SBMM_F16=0 as in examples/spec_sampling.rs.
+//! ARANI_ATTN_SPLIT=0 runs the drafter's attention as dattn rather than dattn_split
 //! (Drafter::attn_split, on by default, which Drafter::load reads from it).
 //!
 //!     cargo run --release -p muse --example draft_profile -- $MUSE_DIR $DFLASH_DIR [contexts, default 2048,32768] [steps, default 20]
@@ -79,9 +79,9 @@ fn main() -> anyhow::Result<()> {
     let t_load = Instant::now();
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
     m.prefill = Prefill::F16;
-    m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
-    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
+    m.fuse_qkvg = muse::env::var("ARANI_FUSE_QKVG").map_or(true, |v| v != "0");
+    m.fuse_norms = muse::env::var("ARANI_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.sbmm_f16_params = muse::env::var("ARANI_SBMM_F16").map_or(true, |v| v != "0");
     let mut d = Drafter::load(&m, &ddir)?;
     anyhow::ensure!(d.block > K, "a block of {} rows drafts fewer than {K}", d.block);
     let c = d.cfg.clone();

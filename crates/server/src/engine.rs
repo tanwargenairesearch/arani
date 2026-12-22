@@ -345,7 +345,7 @@ fn rendered(content: &Value) -> String {
 }
 
 /// Images in a request's messages (and tool results): the model sees only their placeholders
-/// until muse-rs runs the vision tower.
+/// until Arani runs the vision tower.
 fn images(messages: &[Value]) -> usize {
     messages
         .iter()
@@ -1532,7 +1532,7 @@ pub(crate) mod tests {
     pub(crate) fn tiny_chat() -> Chat {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("muse-server-tiny-chat-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("arani-server-tiny-chat-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let vocab: serde_json::Map<String, Value> = byte_chars().iter().enumerate().map(|(i, c)| (c.to_string(), json!(i))).collect();
         let special = ["<|begin_of_text|>", "<|start|>", "<|message|>", "<|eot|>", "<|eom|>"].map(String::from);

@@ -25,7 +25,7 @@
 //!
 //!     cargo run --release -p muse --example accept_probe -- $MUSE_DIR $DFLASH_DIR OUT.jsonl PROMPT.u32... [--new 384] [--seed 1]
 //!
-//! MUSE_FUSE_QKVG=0, MUSE_FUSE_NORMS=0, MUSE_SBMM_F16=0 as in spec_sampling.
+//! ARANI_FUSE_QKVG=0, ARANI_FUSE_NORMS=0, ARANI_SBMM_F16=0 as in spec_sampling.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -145,9 +145,9 @@ fn main() -> Result<()> {
 
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
     m.prefill = Prefill::F16;
-    m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
-    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
+    m.fuse_qkvg = muse::env::var("ARANI_FUSE_QKVG").map_or(true, |v| v != "0");
+    m.fuse_norms = muse::env::var("ARANI_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.sbmm_f16_params = muse::env::var("ARANI_SBMM_F16").map_or(true, |v| v != "0");
     let d = Drafter::load(&m, &ddir)?;
     ensure!(d.block > K, "the drafter's block of {} rows drafts at most {} tokens, fewer than k = {K}", d.block, d.block - 1);
     let s = SAMPLING;

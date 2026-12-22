@@ -1,7 +1,7 @@
 """Conversations rendered by Muse's chat template through transformers, and their token ids, for
 the Rust chat crate's tests (tests/fixtures/chat_cases.json).
 
-    cd ../engine && HF_HUB_OFFLINE=1 python3 ../muse-rs/scripts/make_chat_fixture.py
+    cd ../engine && HF_HUB_OFFLINE=1 python3 <this repository>/scripts/make_chat_fixture.py
 """
 
 import json

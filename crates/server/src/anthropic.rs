@@ -24,7 +24,7 @@ use crate::engine::{effort, Event, Finish, Reply, Request, Setup, DEFAULT_EFFORT
 use crate::reply::Delta;
 
 /// The signature on our thinking blocks. Clients send it back; it is never checked.
-pub const SIGNATURE: &str = "muse-rs-unsigned";
+pub const SIGNATURE: &str = "arani-unsigned";
 
 pub const PING: &str = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
 

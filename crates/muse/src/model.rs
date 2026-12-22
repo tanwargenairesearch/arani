@@ -280,7 +280,7 @@ impl Cache {
         (0..self.ring.len()).filter(|&i| self.ring[i] < self.max_len)
     }
 
-    /// Moves the checkpoint (see Muse::prefill) to where the cache is now. muse-server calls it
+    /// Moves the checkpoint (see Muse::prefill) to where the cache is now. arani-server calls it
     /// where a prompt ends, before decoding: a next prompt that leaves the reply out (a client that
     /// strips reasoning, say) branches there, and rewinds to it instead of starting over once the
     /// reply has pushed that point out of the rings. Costs a copy of the sliding-window rings.

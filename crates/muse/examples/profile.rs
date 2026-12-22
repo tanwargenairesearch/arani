@@ -2,10 +2,10 @@
 //! bf16 KV cache, at several context lengths (faked, as in examples/speed.rs).
 //!
 //! Also the unprofiled forward's wall time (median of 10, cache rewound in between).
-//! MUSE_FUSE_QKVG=0 runs the matrices that share an input one dispatch each (Muse::fuse_qkvg);
-//! MUSE_FUSE_NORMS=0 and MUSE_SBMM_F16=0 turn off Muse::fuse_norms and Muse::sbmm_f16_params;
-//! MUSE_QMV16=0 turns off Muse::qmv16 (1-4-row matmuls from half parameters).
-//! MUSE_QMM_TILE=rows|32x32|64x32|32x64|64x64 sets Muse::qmm_tile, the f16 prefill matmuls' tile
+//! ARANI_FUSE_QKVG=0 runs the matrices that share an input one dispatch each (Muse::fuse_qkvg);
+//! ARANI_FUSE_NORMS=0 and ARANI_SBMM_F16=0 turn off Muse::fuse_norms and Muse::sbmm_f16_params;
+//! ARANI_QMV16=0 turns off Muse::qmv16 (1-4-row matmuls from half parameters).
+//! ARANI_QMM_TILE=rows|32x32|64x32|32x64|64x64 sets Muse::qmm_tile, the f16 prefill matmuls' tile
 //! (default rows: Muse's table by row count, item 8c).
 //!
 //!     cargo run --release -p muse --example profile -- $MUSE_DIR [contexts, default 0,16384,131072] [chunk tokens, default 512] [f32|f16]
@@ -29,12 +29,12 @@ fn main() -> anyhow::Result<()> {
         Some("f16") => muse::Prefill::F16,
         _ => muse::Prefill::F32,
     };
-    m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
-    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
-    m.qmv16 = std::env::var("MUSE_QMV16").map_or(true, |v| v != "0");
-    if let Ok(v) = std::env::var("MUSE_QMM_TILE") {
-        m.qmm_tile = TileChoice::parse(&v).ok_or_else(|| anyhow::anyhow!("MUSE_QMM_TILE={v}: want rows, 32x32, 64x32, 32x64 or 64x64"))?;
+    m.fuse_qkvg = muse::env::var("ARANI_FUSE_QKVG").map_or(true, |v| v != "0");
+    m.fuse_norms = muse::env::var("ARANI_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.sbmm_f16_params = muse::env::var("ARANI_SBMM_F16").map_or(true, |v| v != "0");
+    m.qmv16 = muse::env::var("ARANI_QMV16").map_or(true, |v| v != "0");
+    if let Ok(v) = muse::env::var("ARANI_QMM_TILE") {
+        m.qmm_tile = TileChoice::parse(&v).ok_or_else(|| anyhow::anyhow!("ARANI_QMM_TILE={v}: want rows, 32x32, 64x32, 32x64 or 64x64"))?;
     }
     println!(
         "prefill matmuls: {:?}, qmm_tile {}, fuse_qkvg {}, fuse_norms {}, sbmm_f16_params {}, qmv16 {}",

@@ -4,6 +4,7 @@ pub mod attention;
 pub mod checkpoint;
 pub mod config;
 pub mod drafter;
+pub mod env;
 pub mod mlx;
 pub mod model;
 pub mod qmv16;

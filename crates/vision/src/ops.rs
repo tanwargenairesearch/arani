@@ -5,11 +5,11 @@ use std::sync::OnceLock;
 
 use crate::{HEADS, HEAD_DIM, HIDDEN};
 
-/// Worker threads: MUSE_VISION_THREADS, else the machine's parallelism.
+/// Worker threads: ARANI_VISION_THREADS, else the machine's parallelism.
 pub fn threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("MUSE_VISION_THREADS")
+        muse::env::var("ARANI_VISION_THREADS")
             .ok()
             .and_then(|s| s.parse().ok())
             .filter(|&n: &usize| n > 0)

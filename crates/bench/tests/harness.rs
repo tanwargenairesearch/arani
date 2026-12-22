@@ -6,10 +6,10 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use bench::agent::Agent;
-use bench::client::Client;
-use bench::modes::{requests, scratch_dir};
-use bench::workspace::{Workspace, READ_CAP};
+use arani_bench::agent::Agent;
+use arani_bench::client::Client;
+use arani_bench::modes::{requests, scratch_dir};
+use arani_bench::workspace::{Workspace, READ_CAP};
 use serde_json::{json, Value};
 
 fn workspace() -> (PathBuf, Workspace) {

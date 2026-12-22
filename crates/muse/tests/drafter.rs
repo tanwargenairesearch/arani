@@ -202,7 +202,7 @@ fn start(m: &Muse, d: &Drafter, prompt: &[u32]) -> (muse::Cache, DraftCache, u32
 
 #[test]
 fn decode_each_hands_out_every_token_once_in_order() {
-    // muse-server streams the tokens from this hook: one missing or repeated is a wrong reply
+    // arani-server streams the tokens from this hook: one missing or repeated is a wrong reply
     let r = reference();
     for chunk in [512, 4] {
         let (m, d) = load(chunk);

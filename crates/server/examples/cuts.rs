@@ -4,10 +4,10 @@
 //! those with the prompt, so they were computed in a 512-row chunk, as a session's snapshot holds
 //! them. For each date and cut: the last prompt row's logits (a hash of their bits, the argmax,
 //! the top-2 margin, the largest difference from the uncut prefill's), then greedy decoding with
-//! the drafter, as muse-server runs it (half-precision prefill matmuls, a bf16 cache, 7 drafts
+//! the drafter, as arani-server runs it (half-precision prefill matmuls, a bf16 cache, 7 drafts
 //! per step in blocks of 8, stopping at a stop token or 128 tokens).
 //!
-//!     cargo run --release -p server --example cuts -- MODEL_DIR DRAFTER_DIR [OUT.jsonl]
+//!     cargo run --release -p arani-server --example cuts -- MODEL_DIR DRAFTER_DIR [OUT.jsonl]
 //!
 //! What the code predicts: cuts 0, 39 and 41 give the same bits (the prompt's rows after the cut
 //! are 116 or more, so half-precision matmuls and one attention split, as in the donor's chunk);
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
     };
     let gpu = Arc::new(mtl::Gpu::new()?);
     let mut muse = Muse::load(gpu, &model)?;
-    muse.prefill = Prefill::F16; // muse-server's default
+    muse.prefill = Prefill::F16; // arani-server's default
     let chat = Chat::from_dir(&model)?;
     let mut d = Drafter::load(&muse, &drafter)?;
     d.block = DRAFT_BLOCK;

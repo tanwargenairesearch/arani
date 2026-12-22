@@ -5,8 +5,8 @@
 //! repetition, as a new server session), `reps` times each, rewinding both caches to the prompt in
 //! between. Wall time of the decode only.
 //! T0=1: greedy instead (argmax one token per forward against decode_each), deterministic, so
-//! two builds or flags compare on the same tokens and steps. MUSE_FUSE_QKVG=0 turns off
-//! Muse::fuse_qkvg, MUSE_FUSE_NORMS=0 Muse::fuse_norms, MUSE_SBMM_F16=0 Muse::sbmm_f16_params.
+//! two builds or flags compare on the same tokens and steps. ARANI_FUSE_QKVG=0 turns off
+//! Muse::fuse_qkvg, ARANI_FUSE_NORMS=0 Muse::fuse_norms, ARANI_SBMM_F16=0 Muse::sbmm_f16_params.
 //!
 //!     cargo run --release -p muse --example spec_sampling -- $MUSE_DIR $DFLASH_DIR TOKENS.u32 [ctx 2048] [new 256] [reps 3] [seed 1]
 
@@ -31,9 +31,9 @@ fn main() -> anyhow::Result<()> {
 
     let mut m = Muse::load(Arc::new(mtl::Gpu::new()?), &dir)?;
     m.prefill = Prefill::F16;
-    m.fuse_qkvg = std::env::var("MUSE_FUSE_QKVG").map_or(true, |v| v != "0");
-    m.fuse_norms = std::env::var("MUSE_FUSE_NORMS").map_or(true, |v| v != "0");
-    m.sbmm_f16_params = std::env::var("MUSE_SBMM_F16").map_or(true, |v| v != "0");
+    m.fuse_qkvg = muse::env::var("ARANI_FUSE_QKVG").map_or(true, |v| v != "0");
+    m.fuse_norms = muse::env::var("ARANI_FUSE_NORMS").map_or(true, |v| v != "0");
+    m.sbmm_f16_params = muse::env::var("ARANI_SBMM_F16").map_or(true, |v| v != "0");
     let greedy = std::env::var("T0").is_ok_and(|v| v == "1");
     let d = muse::Drafter::load(&m, &ddir)?;
     let s = Sampling { temperature: 1.0, top_k: 64, top_p: 0.95 };

@@ -1,7 +1,7 @@
 """Write tests/fixtures/tiny_int4: a tiny random Muse in Meta's packed INT4 layout, plus what the
 Python engine (../engine, float32) computes on it. The Rust tests check themselves against this.
 
-    cd ../engine && HF_HUB_OFFLINE=1 python3 ../muse-rs/scripts/make_tiny_fixture.py
+    cd ../engine && HF_HUB_OFFLINE=1 python3 <this repository>/scripts/make_tiny_fixture.py
 """
 
 import json

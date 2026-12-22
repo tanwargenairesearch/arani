@@ -1,8 +1,8 @@
-//! muse-bench: long-running coding-agent sessions against an OpenAI-style chat server.
+//! arani-bench: long-running coding-agent sessions against an OpenAI-style chat server.
 //!
-//!     muse-bench tasks  [options]            live agent tasks with checked outcomes
-//!     muse-bench replay [options] [--recall] a scripted session growing to --context tokens
-//!     muse-bench requests --file F.jsonl     recorded request bodies, sent as they are
+//!     arani-bench tasks  [options]            live agent tasks with checked outcomes
+//!     arani-bench replay [options] [--recall] a scripted session growing to --context tokens
+//!     arani-bench requests --file F.jsonl     recorded request bodies, sent as they are
 //!
 //! options: --url http://127.0.0.1:8080/v1   --model muse   --api-key-env VAR   --repo DIR
 //!          --context N (replay, default 32768)   --decode-tokens 16   --file-chars 12000
@@ -12,8 +12,8 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
-use bench::client::Client;
-use bench::modes::{replay, tasks, ReplayOpts, TaskOpts};
+use arani_bench::client::Client;
+use arani_bench::modes::{replay, tasks, ReplayOpts, TaskOpts};
 use serde_json::json;
 
 fn main() -> Result<()> {
@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     let (mut url, mut model, mut key_env) = ("http://127.0.0.1:8080/v1".to_string(), "muse".to_string(), None::<String>);
     let mut repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../engine"));
     let mut ro = ReplayOpts { context: 32768, decode_tokens: 16, file_chars: 12000, recall: false };
-    let mut to = TaskOpts { max_steps: 15, max_tokens: 3072, python: bench::workspace::find_python(), verbose: true, only: vec![] };
+    let mut to = TaskOpts { max_steps: 15, max_tokens: 3072, python: arani_bench::workspace::find_python(), verbose: true, only: vec![] };
     let (mut effort, mut temperature, mut sessions, mut out) = ("medium".to_string(), 0.0f64, true, None::<PathBuf>);
     let mut file = None::<PathBuf>;
     while let Some(flag) = args.next() {
@@ -60,7 +60,7 @@ fn main() -> Result<()> {
     let mut client = Client::new(&url, &model, key);
     if mode == "requests" {
         // the bodies carry their own settings
-        let result = bench::modes::requests(&client, &file.context("requests needs --file")?)?;
+        let result = arani_bench::modes::requests(&client, &file.context("requests needs --file")?)?;
         if let Some(p) = out {
             std::fs::write(&p, serde_json::to_string_pretty(&result)?)?;
             println!("wrote {}", p.display());

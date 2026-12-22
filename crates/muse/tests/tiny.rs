@@ -136,7 +136,7 @@ fn prefill_reuses_the_longest_prefix_the_rings_allow() {
 
 #[test]
 fn reusable_predicts_what_prefill_keeps() {
-    // muse-server plans its snapshots with Muse::reusable / reusable_from, so they must agree with
+    // arani-server plans its snapshots with Muse::reusable / reusable_from, so they must agree with
     // prefill in every branch: plain reuse, ring reach, checkpoint restore, checkpoint too late,
     // and a cache just restored from a snapshot.
     let m = small_rings(); // window 8, rings of 12 slots
@@ -193,7 +193,7 @@ fn a_snapshot_starts_another_cache() {
 
 #[test]
 fn a_checkpoint_where_the_prompt_ends_serves_the_next_prompt_without_the_reply() {
-    // muse-server checkpoints each prompt's end: when the client drops the reply (tau2 strips the
+    // arani-server checkpoints each prompt's end: when the client drops the reply (tau2 strips the
     // reasoning), the next prompt branches there, long after the reply left it out of the rings
     let m = small_rings(); // rings of 12 = window 8 + chunk 4
     let (prompt, _, _) = reference();

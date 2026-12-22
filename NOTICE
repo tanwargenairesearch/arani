@@ -1,13 +1,13 @@
-muse-rs
+Arani
 Copyright 2026 Mohit Tanwar
 
 Licensed under the Apache License, Version 2.0 (LICENSE).
 
-muse-rs is an independent project. It is not affiliated with, sponsored by or endorsed by
+Arani is an independent project. It is not affiliated with, sponsored by or endorsed by
 Meta or Apple. "Muse Glimmer" names Meta's model; it is used here only to say which model
 this engine runs.
 
-This repository includes or derives from the following third-party work.
+Arani includes or derives from the following third-party work.
 
 --------------------------------------------------------------------------------------------
 MLX

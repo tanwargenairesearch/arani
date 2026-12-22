@@ -92,7 +92,7 @@ fn write_str(s: &str, out: &mut String) {
 }
 
 /// Today's date as YYYY-MM-DD (UTC), from days since the epoch (Howard Hinnant's civil_from_days).
-/// muse-server fixes it per session, so a session's prompts keep their prefix past midnight.
+/// arani-server fixes it per session, so a session's prompts keep their prefix past midnight.
 pub fn today() -> String {
     let days = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86_400) as i64;
     let z = days + 719_468;

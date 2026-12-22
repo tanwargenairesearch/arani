@@ -1,11 +1,11 @@
-//! muse-server: Muse Glimmer 1.5 on the Rust engine, behind OpenAI's chat API and Anthropic's
+//! arani-server: Muse Glimmer 1.5 on the Arani engine, behind OpenAI's chat API and Anthropic's
 //! Messages API.
 //!
-//!     muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
-//!                 [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
-//!                 [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
-//!                 [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
-//!                 [--check-reuse] [--date YYYY-MM-DD] [--log FILE]
+//!     arani-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
+//!                  [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
+//!                  [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+//!                  [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
+//!                  [--check-reuse] [--date YYYY-MM-DD] [--log FILE]
 //!
 //! POST /v1/chat/completions takes OpenAI chat requests, tools and `stream` included, plus
 //! "session". POST /v1/messages takes Anthropic Messages requests (Claude Code's), streamed or not,
@@ -105,11 +105,11 @@ struct Args {
     log: Option<PathBuf>,
 }
 
-const USAGE: &str = "muse-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
-            [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
-            [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
-            [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
-            [--check-reuse] [--date YYYY-MM-DD] [--log FILE]";
+const USAGE: &str = "arani-server --model-dir DIR [--port 8080] [--max-context 65536] [--kv bf16|f32] [--sessions 2]
+             [--snapshots 4] [--snapshot-max-gib 2] [--prefill f16|f32]
+             [--draft DRAFTER_DIR [--draft-k 7] [--draft-block 8]]
+             [--spec-policy adaptive|always] [--transcript own|client] [--prefix-reuse on|off]
+             [--check-reuse] [--date YYYY-MM-DD] [--log FILE]";
 
 fn args() -> Result<Args> {
     let mut a = Args {

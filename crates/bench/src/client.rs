@@ -1,4 +1,4 @@
-//! A blocking client for OpenAI-style chat servers: muse-server, llama.cpp, vLLM, SGLang, LM Studio.
+//! A blocking client for OpenAI-style chat servers: arani-server, llama.cpp, vLLM, SGLang, LM Studio.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ pub struct Client {
     http: ureq::Agent,
     /// fields added to every request: temperature, reasoning_effort, ...
     pub extra: Map<String, Value>,
-    /// send muse-server's "session" field, so each run keeps its own cache and transcript
+    /// send arani-server's "session" field, so each run keeps its own cache and transcript
     pub sessions: bool,
 }
 
@@ -28,11 +28,11 @@ pub struct Reply {
     pub cached_tokens: Option<usize>,
     pub wall_s: f64,
     /// time to the first token, and decoding the rest, when the server reports them
-    /// (muse-server and llama.cpp: "timings")
+    /// (arani-server and llama.cpp: "timings")
     pub prefill_s: Option<f64>,
     pub decode_s: Option<f64>,
     pub kv_bytes: Option<u64>,
-    /// the server's "timings" as sent (muse-server: prefix_reason, snapshots, ...), or null
+    /// the server's "timings" as sent (arani-server: prefix_reason, snapshots, ...), or null
     pub timings: Value,
 }
 

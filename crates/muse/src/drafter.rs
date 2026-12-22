@@ -222,8 +222,8 @@ pub struct Drafter {
     /// The block's attention as dattn_split, keys split across SIMD groups and K/V read once for 4
     /// query heads, rather than dattn: the same result up to float32 rounding (needs the heads in
     /// fours; else dattn). Default on (phase C item 6b: the drafter's attention 4.60 -> 1.51 ms per
-    /// draft step at 2k, drafted decode at T 0 on muse-bench tasks 44.3 -> 45.0 tok/s, median of 3);
-    /// MUSE_ATTN_SPLIT=0 at Drafter::load turns it off.
+    /// draft step at 2k, drafted decode at T 0 on arani-bench tasks 44.3 -> 45.0 tok/s, median of 3);
+    /// ARANI_ATTN_SPLIT=0 at Drafter::load turns it off.
     pub attn_split: bool,
     gpu: Arc<Gpu>,
     kn: Kernels,
@@ -458,7 +458,7 @@ impl Drafter {
         let chunk = muse.chunk;
         Ok(Self {
             block: cfg.block_size.min(8),
-            attn_split: std::env::var("MUSE_ATTN_SPLIT").map_or(true, |v| v != "0"),
+            attn_split: crate::env::var("ARANI_ATTN_SPLIT").map_or(true, |v| v != "0"),
             fc: q4("fc")?,
             hidden_norm: f("hidden_norm.weight")?,
             norm: f("norm.weight")?,

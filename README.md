@@ -1,8 +1,8 @@
-# muse-rs
+# Arani
 
 A Rust inference engine for Meta's Muse Glimmer 1.5 30B (INT4) on Apple GPUs, driving Metal
-directly. It comes with muse-server, which serves OpenAI chat and Anthropic Messages APIs, and
-muse-bench, an agent harness that benchmarks long-running agent sessions against any
+directly. It comes with arani-server, which serves OpenAI chat and Anthropic Messages APIs, and
+arani-bench, an agent harness that benchmarks long-running agent sessions against any
 OpenAI-style server over HTTP.
 
 A Python engine on MLX came first and was the reference: every Rust stage was checked against
@@ -10,7 +10,9 @@ what it computes. That engine is not part of this repository. Labels such as A8 
 name its stages; R0-R8 are this engine's (see Status). The scripts that regenerate the test
 fixtures need it (see Layout); the committed fixtures don't.
 
-muse-rs is an independent project. It is not affiliated with or endorsed by Meta.
+The name is Sanskrit: *araṇi* (अरणि), the pair of fire-sticks that kindle the Vedic fire.
+
+Arani is an independent project. It is not affiliated with or endorsed by Meta.
 
 ## Requirements
 
@@ -64,9 +66,9 @@ crates/
            the DFlash-2 drafter (drafter.rs, drafter.metal) and speculative decoding (spec.rs)
   chat/    the tokenizer and Meta's chat template (MiniJinja set up as transformers sets up Jinja2),
            and the agent's pieces: tool results, parsing turns and tool calls
-  server/  muse-server: OpenAI chat and Anthropic Messages APIs; sessions keep their cache and exact
+  server/  arani-server: OpenAI chat and Anthropic Messages APIs; sessions keep their cache and exact
            token transcript
-  bench/   muse-bench: the coding-agent harness and its benchmarks, against any OpenAI-style server
+  bench/   arani-bench: the coding-agent harness and its benchmarks, against any OpenAI-style server
   vision/  Muse's vision encoder as a CPU float32 reference, checked against transformers
 tests/fixtures/
   tiny_int4/         a tiny random Muse in Meta's INT4 layout + the Python engine's float32 outputs
@@ -101,8 +103,8 @@ cargo run --release -p muse --example attention               # prefill attentio
 Serve Muse on `http://127.0.0.1:8080` (local connections only), and send it a request:
 
 ```bash
-cargo run --release -p server -- --model-dir $MUSE_DIR --max-context 65536
-cargo run --release -p server -- --model-dir $MUSE_DIR --draft $DFLASH_DIR   # speculative decoding
+cargo run --release -p arani-server -- --model-dir $MUSE_DIR --max-context 65536
+cargo run --release -p arani-server -- --model-dir $MUSE_DIR --draft $DFLASH_DIR   # speculative decoding
 
 curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model": "muse", "messages": [{"role": "user", "content": "Hello"}]}'
@@ -114,8 +116,8 @@ LM Studio, with `--url` and `--model`). `tasks` and `replay` work on a repositor
 published, so on another repository use `replay` or `requests`:
 
 ```bash
-cargo run --release -p bench -- tasks --json tasks.json
-cargo run --release -p bench -- replay --context 131072 --recall --json replay.json
+cargo run --release -p arani-bench -- tasks --json tasks.json
+cargo run --release -p arani-bench -- replay --context 131072 --recall --json replay.json
 ```
 
 There's no offline Metal compiler without Xcode, so kernels are compiled from source when the
@@ -210,7 +212,7 @@ aren't overwritten while the cache stays at or past it. A rewind the rings can't
 to the checkpoint, if that is at or before the rewind point, and recomputes from there. The second
 recall question then recomputes about 25 tokens instead of 128k.
 
-**Snapshots** (`Cache::snapshot`, `restore`) copy a whole cache at its current length. muse-server
+**Snapshots** (`Cache::snapshot`, `restore`) copy a whole cache at its current length. arani-server
 uses them for prefixes that sessions share. When a new conversation shares at least 256 tokens
 with another session (the system prompt and tools, say), it prefills to the end of that prefix,
 snapshots there, and later sessions start from the snapshot. Restored logits equal recomputed ones
@@ -237,7 +239,7 @@ A weight is read once per 32 tokens (qmv: once per 8). Forwards of 16 tokens or 
 Checked against a CPU matmul, with the row count not a multiple of the tile and token counts on
 either side of 32. On real Muse it prefills 96 tok/s; MLX's kernels (below) 109, now the default.
 
-## R6: muse-server
+## R6: arani-server
 
 Two APIs over one engine:
 - `POST /v1/chat/completions`: OpenAI chat requests with tools, streamed or not, plus a `session`
@@ -314,7 +316,7 @@ Prefix hygiene:
 - Every prompt's end is checkpointed (`Cache::checkpoint`), so a next prompt that leaves the reply
   out rewinds there. `timings.checkpoint_ms` gives the copy's time.
 
-Measured on M4 Pro with `muse-bench requests` on the 30 BFCL first prompts (130,518 tokens,
+Measured on M4 Pro with `arani-bench requests` on the 30 BFCL first prompts (130,518 tokens,
 `--sessions 2`, the two builds alternating, 3 runs each, medians). Against the phase B baseline
 (commit "server: a continuing request with changed tools or effort renders afresh"), the date pin
 and snapshots (the next commit, "server: prefix hygiene, a pinned date per session and a
@@ -323,14 +325,14 @@ system-block snapshot"):
 - cut the time to first token from 838.7 s to 536.9 s over all prompts, and from 37.1 s to 7.8 s
   per prompt (median).
 
-In `muse-bench tasks` with the drafter, `checkpoint_ms` has a median of 1.6 ms and a maximum of
+In `arani-bench tasks` with the drafter, `checkpoint_ms` has a median of 1.6 ms and a maximum of
 9.8 ms: 0.04% of prefill and decode.
 
 Snapshots live in CPU memory. Each holds the sliding-window rings (98 MiB) and the global layers'
 rows up to its point (13 KiB a token): 131 MiB at 2.6k tokens, 150 MiB at 4k, 1.8 GiB at 139k, so
 four could take 7 GiB without the byte cap. `timings.snapshot_bytes` gives what all held snapshots
 take. In the runs above they came to at most 0.63 GiB (BFCL first prompts) and 0.43 GiB
-(`muse-bench tasks`). In phase C's block E (drafted `muse-bench tasks` at T 0, 3 runs, the build
+(`arani-bench tasks`). In phase C's block E (drafted `arani-bench tasks` at T 0, 3 runs, the build
 at commit "Server: a new session takes the evicted one's caches, emptied"), the server's peak
 footprint was 6.63 GiB against 6.43 in phase B, with `kv_bytes` unchanged at 1.82 GiB. What the
 snapshots bought: 16,511 prompt tokens prefilled instead of 18,550, and a drafted time to first
@@ -427,7 +429,7 @@ Tests (52, on the real tokenizer and a tiny model; each change has a planted bug
   opened the day before, and a new conversation gets today's date. The planted bug, the route
   rendering every session with today's date, fails it.
 
-## R7: muse-bench
+## R7: arani-bench
 
 The Python engine's agent loop and benchmarks (A12), as a client of any OpenAI-style server:
 - **tools:** `list_files`, `read_file`, `grep`, `edit_file`, `run_tests`, with the same outputs and
@@ -568,7 +570,7 @@ k = 7 stays the default (`--draft-k`, `--draft-block`).
 
 ## Measured on real Muse
 
-**Agent tasks** (`muse-bench tasks`: 5 repository questions and 2 bug fixes; greedy, reasoning
+**Agent tasks** (`arani-bench tasks`: 5 repository questions and 2 bug fixes; greedy, reasoning
 effort medium, bf16 KV):
 
 | engine | passed | wall time | decode |
@@ -581,7 +583,7 @@ effort medium, bf16 KV):
 Prefill is the same with and without the drafter (the first token of a step: 2.4–15.7 s). What's
 left of the 4.3 minutes is mostly prefill.
 
-**128k replay with recall** (`muse-bench replay --context 131072 --recall`): reading the Python
+**128k replay with recall** (`arani-bench replay --context 131072 --recall`): reading the Python
 engine's repository file by file to 133.6k tokens, then asking for three facts planted at 10%, 49%
 and 88% depth.
 
@@ -638,7 +640,7 @@ the small-batch kernels). On real Muse with a bf16 KV cache, against Python's fl
 
 Half moves the logits by about as much as the bf16 KV cache already does. bfloat16 is as fast and
 seven times further off, so it isn't offered. Nothing overflowed, though half's range (±65504) is
-what to watch. `muse-server` prefills in half by default (`--prefill f32` to turn it off). The
+what to watch. `arani-server` prefills in half by default (`--prefill f32` to turn it off). The
 library defaults to float32, so the exactness tests are unchanged.
 
 | prefill (`examples/speed.rs`, bf16 KV) | float32 | half | Python (A12) |
@@ -691,7 +693,7 @@ for measuring on other chips.
 
 ## Weights read in place from the files
 
-muse-rs used to copy every tensor from the mapped safetensors files into Metal buffers it
+Arani used to copy every tensor from the mapped safetensors files into Metal buffers it
 allocated. That made the weights process memory: they counted in the process's footprint (19.1 GiB
 in the llama.cpp comparison, against llama.cpp's 5.8 GiB), and under memory pressure macOS could
 only compress them or swap them out. llama.cpp maps its model file and lets Metal read the mapped
@@ -750,7 +752,7 @@ So the drop from 19.1 to 6.2 GiB is mostly the weights moving from the process's
 system's. While the server runs, they still take about 14 GB of RAM either way.
 
 llama.cpp maps its file too, so 6.2 against 5.8 GiB compares the memory other than the weights. For
-muse-rs that is:
+Arani that is:
 - the two sessions' KV caches, reserved for the full context (about 3.9 GB) but resident only as
   positions get written;
 - the 1.3 GB of scale tables;
@@ -786,7 +788,7 @@ What it shows:
 - **The KV cache fills as it's used.** After one 8k request the process's Metal buffers held
   3.1 GiB; over the full benchmark the footprint peaked at 6.2 GiB. So 3.59 GiB is the memory at
   that moment, not the KV reservation.
-- Serving, muse-rs uses the 13.4 GiB of weights plus 3.6-6.2 GiB of everything else, depending on
+- Serving, Arani uses the 13.4 GiB of weights plus 3.6-6.2 GiB of everything else, depending on
   how much KV cache the sessions have written: about 17-20 GiB.
 
 These are differences of system-wide counters, so other processes move them too: the level after
@@ -817,7 +819,7 @@ the next task's requests:
 llama.cpp maps its file too, so its figure also needs its file added (14.6 GiB of Q4_K GGUF).
 ollama loads without mapping, so its figure includes the weights.
 
-The same run passed `muse-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
+The same run passed `arani-bench tasks` 7/7 (5.9 min, without drafting) and 25 of 30 BFCL
 multi_turn_base tasks.
 
 Not yet repeated on the real model with this build: the logit check against Python

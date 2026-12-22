@@ -1,6 +1,6 @@
 //! The agent loop over HTTP: ask the server, run the tool calls it returns, send the results back,
 //! until it answers the user. Messages go back exactly as the server returned them, so a server that
-//! keeps transcripts (muse-server) only prefills what is new.
+//! keeps transcripts (arani-server) only prefills what is new.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -87,7 +87,7 @@ impl Agent<'_> {
             for c in &calls {
                 let name = c["function"]["name"].as_str().unwrap_or("").to_string();
                 let out = match c["x_error"].as_str() {
-                    Some(e) => Err(e.to_string()), // muse-server couldn't parse the call
+                    Some(e) => Err(e.to_string()), // arani-server couldn't parse the call
                     None => {
                         let args = &c["function"]["arguments"];
                         let args = match args {

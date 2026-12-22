@@ -55,7 +55,7 @@ pub fn scratch_dir(tag: &str) -> Result<PathBuf> {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
-    let d = std::env::temp_dir().join(format!("muse-bench-{tag}-{}-{n}-{nanos}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("arani-bench-{tag}-{}-{n}-{nanos}", std::process::id()));
     fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -401,7 +401,7 @@ pub fn tasks(client: &Client, repo: &Path, o: &TaskOpts) -> Result<Value> {
 
 /// Sends each request body of a JSON Lines file as it is (only "model" is added when missing), in
 /// order. Reports what the server reused of each prompt and how long the rest took to prefill,
-/// with muse-server's reasons and snapshots when it sends them.
+/// with arani-server's reasons and snapshots when it sends them.
 pub fn requests(client: &Client, file: &Path) -> Result<Value> {
     let text = fs::read_to_string(file).with_context(|| format!("--file {}", file.display()))?;
     let bodies = text

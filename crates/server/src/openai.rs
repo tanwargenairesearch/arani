@@ -148,8 +148,8 @@ impl Stream {
 
 /// GET /v1/models, in OpenAI's shape and Anthropic's at once (one entry, both sets of fields).
 pub fn models(max_context: usize) -> Value {
-    let m = json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "muse-rs",
-                   "type": "model", "display_name": "Muse Glimmer 1.5 30B (INT4, muse-rs)", "created_at": "2026-01-01T00:00:00Z",
+    let m = json!({"id": MODEL, "object": "model", "created": 0, "owned_by": "arani",
+                   "type": "model", "display_name": "Muse Glimmer 1.5 30B (INT4, Arani)", "created_at": "2026-01-01T00:00:00Z",
                    "context_length": max_context});
     json!({"object": "list", "data": [m], "has_more": false, "first_id": MODEL, "last_id": MODEL})
 }

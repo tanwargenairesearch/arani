@@ -1,13 +1,13 @@
 [package]
-name = "server"
+name = "arani-server"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "muse-server: OpenAI chat and Anthropic Messages APIs over the Rust Muse engine, sessions keep exact token transcripts"
+description = "arani-server: OpenAI chat and Anthropic Messages APIs over the Arani engine running Muse Glimmer 1.5; sessions keep exact token transcripts"
 
 [[bin]]
-name = "muse-server"
+name = "arani-server"
 path = "src/main.rs"
 
 [dependencies]

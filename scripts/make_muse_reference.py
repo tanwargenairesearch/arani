@@ -1,7 +1,7 @@
 """What the Python engine (../engine) computes for real Muse Glimmer 1.5 INT4 in float32, for the
 Rust engine's real-model test (crates/muse/tests/real.rs). Needs ~16 GB of GPU memory.
 
-    cd ../engine && HF_HUB_OFFLINE=1 python3 ../muse-rs/scripts/make_muse_reference.py
+    cd ../engine && HF_HUB_OFFLINE=1 python3 <this repository>/scripts/make_muse_reference.py
 """
 
 import pathlib

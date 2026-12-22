@@ -1,7 +1,7 @@
 """Reference tensors for Muse Glimmer 1.5's vision encoder, computed by Hugging Face transformers on the CPU in
 float32, for the Rust vision crate's tests.
 
-    nice -n 19 python3 scripts/make_vision_fixture.py      # from muse-rs/, a Python with torch and transformers
+    nice -n 19 python3 scripts/make_vision_fixture.py      # from the repository root, a Python with torch and transformers
 
 Writes, from nothing but the checkpoint's shard 4 and three images it draws itself:
     tests/fixtures/vision/a_square.{png,safetensors}           committed (126 x 126 -> 112 x 112, 16 tokens)
@@ -917,8 +917,8 @@ def main():
 
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     manifest.update({
-        "generator": "muse-rs/scripts/make_vision_fixture.py",
-        "command": "cd muse-rs && nice -n 19 python3 scripts/make_vision_fixture.py",
+        "generator": "scripts/make_vision_fixture.py",
+        "command": "nice -n 19 python3 scripts/make_vision_fixture.py",
         "checkpoint": {"repo": REPO, "revision": REVISION, "shard": SHARD,
                        "shard_sha256": "6508c18bc571cbda27c20d9108741641b9ac0cf4bc180efc1cf032512650acd5 (HF blob name)",
                        "vision_tensors_read": 1309, "language_model_loaded": False},
