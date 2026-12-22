@@ -304,7 +304,9 @@ Prefix hygiene:
   midnight. A session opened after midnight renders the new day, which parts from snapshots taken
   the day before at the day (token 39 of Muse's system block), and from another run's prompts.
   `--date YYYY-MM-DD` pins one date for every session, for runs that must send the same prompts
-  whatever the clock; `timings.date` gives each prompt's.
+  whatever the clock; `timings.date` gives each prompt's. Routing compares a request with each
+  session as that session renders it, so a retry or an assistant prefill sent after midnight still
+  finds the session that holds its prompt.
 - A fresh prompt's system block (system message, tools, effort) is snapshotted where it ends, so
   later conversations with the same setup start from there, in any session. `--snapshots N` sets
   how many are kept (default 4; 0 turns them off), and `--snapshot-max-gib G` their size in all
@@ -378,7 +380,7 @@ session's conversation stays as it was, and the reply is empty, with `timings.cl
 client and server has to close its own connection to the server when its client leaves, or the
 server never sees it.
 
-Tests (51, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
+Tests (52, on the real tokenizer and a tiny model; each change has a planted bug that fails them):
 - a continued transcript equals the template's rendering when the model wrote what the template
   writes, system notices and images included;
 - a changed history renders afresh; a changed tool list or effort renders afresh, with the new
@@ -420,7 +422,10 @@ Tests (51, on the real tokenizer and a tiny model; each change has a planted bug
   SHA-256 as FIPS 180-4 and Python's hashlib give it, and changes with the date; `--date` takes
   only YYYY-MM-DD. Of 5 planted bugs, all 5 fail: a new session's date from the clock, the route's
   render from the clock, the hash without the prompt's last token, any month taken, and timings
-  giving the engine's date rather than the session's.
+  giving the engine's date rather than the session's;
+- without `--date`, a request sent after midnight still finds the session that holds its prompt,
+  opened the day before, and a new conversation gets today's date. The planted bug, the route
+  rendering every session with today's date, fails it.
 
 ## R7: muse-bench
 

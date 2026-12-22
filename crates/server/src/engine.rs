@@ -761,17 +761,23 @@ impl Engine {
             return Ok((name, "continues", None));
         }
         if !self.sessions.is_empty() {
-            let date = self.date();
-            let ids = render_ids(&self.chat, &req.messages, &req.setup, Some(&date))?;
-            let floor = system_len(&self.chat, &req.messages, &req.setup, Some(&date), &ids)?.unwrap_or(0) + ROUTE_MARGIN;
-            let best = self
-                .sessions
-                .iter()
-                .map(|(k, s)| (k, self.muse.reusable(&s.cache, &ids)))
-                .filter(|&(_, n)| n >= floor)
-                .max_by_key(|&(_, n)| n)
-                .map(|(k, _)| k.clone());
-            if let Some(name) = best {
+            // the request as each session would render it, with the date that session keeps: one
+            // opened before midnight still holds this prompt, today's date or not
+            let mut rendered: HashMap<&str, (Vec<u32>, usize)> = HashMap::new();
+            let mut best: Option<(&String, usize)> = None;
+            for (k, s) in &self.sessions {
+                if !rendered.contains_key(s.date.as_str()) {
+                    let ids = render_ids(&self.chat, &req.messages, &req.setup, Some(&s.date))?;
+                    let floor = system_len(&self.chat, &req.messages, &req.setup, Some(&s.date), &ids)?.unwrap_or(0) + ROUTE_MARGIN;
+                    rendered.insert(&s.date, (ids, floor));
+                }
+                let (ids, floor) = &rendered[s.date.as_str()];
+                let n = self.muse.reusable(&s.cache, ids);
+                if n >= *floor && best.is_none_or(|(_, m)| n >= m) {
+                    best = Some((k, n));
+                }
+            }
+            if let Some(name) = best.map(|(k, _)| k.clone()) {
                 self.session(&name);
                 return Ok((name, "prefix", None));
             }
@@ -1702,6 +1708,34 @@ pub(crate) mod tests {
         let again = [a1.clone(), vec![json!({"role": "assistant", "content": "Reading."})]].concat();
         let r = e.complete(&ask(&again)).unwrap();
         assert_eq!((timing(&r, "route"), timing(&r, "session")), (json!("prefix"), timing(&ra, "session")));
+    }
+
+    #[test]
+    fn after_midnight_a_request_still_finds_the_session_that_holds_its_prompt() {
+        // no --date: a session keeps the day it started, so the route compares the request with it
+        // as it would render it, yesterday's date and all. A retry or an assistant prefill sent past
+        // midnight goes where its prompt is cached, not to a new session that prefills it all again;
+        // a new conversation still gets today's date
+        let mut e = tiny();
+        e.transcript = Transcript::Client;
+        let ask = |m: &[Value]| {
+            let mut b = ask("", m);
+            b.as_object_mut().unwrap().remove("tools");
+            b
+        };
+        let files: Vec<String> = (0..16).map(|i| format!("f{i}.py")).collect();
+        let a1 = q(&format!("Which functions read files from the disk, line by line, in {}?", files.join(", ")));
+        let ra = e.complete(&ask(&a1)).unwrap();
+        e.complete(&ask(&q("Something else entirely."))).unwrap();
+        e.today = || "2031-01-02".into();
+        let again = [a1.clone(), vec![json!({"role": "assistant", "content": "Reading."})]].concat();
+        let r = e.complete(&ask(&again)).unwrap();
+        assert_eq!((timing(&r, "route"), timing(&r, "session")), (json!("prefix"), timing(&ra, "session")));
+        assert_eq!(timing(&r, "date"), "2031-01-01");
+        let first = ra["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert!(cached(&r) >= first, "{} of {first}", cached(&r));
+        let rc = e.complete(&ask(&q("A third question."))).unwrap();
+        assert_eq!((timing(&rc, "route"), timing(&rc, "date")), (json!("new"), json!("2031-01-02")));
     }
 
     #[test]
