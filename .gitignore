@@ -1,3 +1,14 @@
 /target
 .DS_Store
 /tests/fixtures/vision/large/
+
+# local tooling and secrets: never commit
+.claude/
+.env
+.env.*
+*.pem
+*.key
+
+# local runs and logs
+*.log
+/runs/
