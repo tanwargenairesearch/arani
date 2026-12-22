@@ -7,7 +7,7 @@
 //! Instantiated with float32 activations, like the rest of the engine, for Meta's group of 256.
 //! Launch rules follow MLX's host code: qmv for few tokens (each token reads the weights), qmm_t
 //! (32 x 32 tiles on the matrix units) for many. The half-precision qmm_t also comes in larger
-//! tiles (QmmTile), MLX's own template with BM and BN of 64.
+//! tiles (QmmTile), MLX's own template with BM and BN of 64, picked by row count (BY_ROWS).
 
 use anyhow::Result;
 use mtl::{Arg, Batch, Gpu, Pipeline};
@@ -85,6 +85,11 @@ impl QmmTile {
         Self::ALL.into_iter().find(|t| t.name() == s)
     }
 
+    /// BY_ROWS's tile for a t-row matmul: the entry of t's 32-row block, the last past 512 rows
+    pub fn for_rows(t: usize) -> QmmTile {
+        BY_ROWS[((t.max(1) - 1) / 32).min(BY_ROWS.len() - 1)]
+    }
+
     /// the aligned kernel's name in SRC (the unaligned one adds "_unaligned")
     fn kernel(self) -> &'static str {
         match self {
@@ -103,6 +108,72 @@ impl QmmTile {
 impl std::fmt::Display for QmmTile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// The half-precision qmm_t's tile by row count (QmmTile::for_rows, TileChoice::ByRows): one tile
+/// per 32-row block of a matmul's rows, entry i for t in 32i+1 ..= 32i+32, the last also for t
+/// past 512 (only a chunk over 512 rows). Set from `examples/qmm_rows sweep` (item 8c). Rows 1-16
+/// never reach qmm_t for Muse's shapes: the small-batch kernels take them.
+///
+/// Set by `qmm_rows sweep` (2026-12-22): per block, the tile with the least time per forward summed
+/// over the block's first and last row count. 32-row tiles where a 64-row tile pads 32 rows more
+/// (t mod 64 in 1-32: 32x32 to 32 rows, then 32x64) and at 33-64 rows (32x32); 64-row tiles in the
+/// other blocks past 96 rows (64x32 at 97-128, then 64x64), where both pad alike and 64 rows
+/// dequantize each weight half as often.
+pub const BY_ROWS: [QmmTile; 16] = [
+    QmmTile::T32x32,
+    QmmTile::T32x32,
+    QmmTile::T32x64,
+    QmmTile::T64x32,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+    QmmTile::T32x64,
+    QmmTile::T64x64,
+];
+
+/// How the half-precision qmm_t's tile is picked for a t-row matmul (Muse::qmm_tile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileChoice {
+    /// BY_ROWS's entry for t's 32-row block
+    ByRows,
+    /// the same tile at every t
+    Fixed(QmmTile),
+}
+
+impl TileChoice {
+    /// the tile for a t-row matmul
+    pub fn tile(self, t: usize) -> QmmTile {
+        match self {
+            TileChoice::ByRows => QmmTile::for_rows(t),
+            TileChoice::Fixed(tile) => tile,
+        }
+    }
+
+    /// "rows" (ByRows) or a tile's name (Fixed), as Display writes them
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "rows" {
+            Some(TileChoice::ByRows)
+        } else {
+            QmmTile::parse(s).map(TileChoice::Fixed)
+        }
+    }
+}
+
+impl std::fmt::Display for TileChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TileChoice::ByRows => f.write_str("rows"),
+            TileChoice::Fixed(tile) => f.write_str(tile.name()),
+        }
     }
 }
 

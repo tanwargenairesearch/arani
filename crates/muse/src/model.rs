@@ -368,12 +368,13 @@ pub struct Muse {
     pub use_qmm: bool,
     /// with Matmul::Mlx: the precision of prefill matmuls (default F32)
     pub prefill: Prefill,
-    /// with Prefill::F16: the tile of the 16-bit prefill matmuls (MLX's qmm_t: past the small-batch
-    /// kernel's 16 rows, the drafter's matmuls included). Default 64 x 64 (phase C item 8b: a
-    /// 512-row chunk's matmuls 7.1% faster than MLX's own 32 x 32 in examples/qmm64; prefill at 2k
-    /// and the chunks at 16k-128k +5.9-7.2% in examples/speed); a larger tile dequantizes each
-    /// weight fewer times per multiply-add. The same values, bit for bit (tests/qmm.rs).
-    pub qmm_tile: crate::mlx::QmmTile,
+    /// with Prefill::F16: how the 16-bit prefill matmuls (MLX's qmm_t: past the small-batch
+    /// kernel's 16 rows, the drafter's context matmuls included) pick their tile for t rows.
+    /// Default ByRows (phase C item 8c): mlx::BY_ROWS's tile for t's 32-row block, because qmm_t
+    /// multiplies whole BM-row tiles of x: a larger tile dequantizes each weight fewer times per
+    /// multiply-add, but pads t to a multiple of its BM rows. Fixed(T64x64) is item 8b's choice
+    /// for every t, faster at 512 rows. The same values with any tile, bit for bit (tests/qmm.rs).
+    pub qmm_tile: crate::mlx::TileChoice,
     /// with Matmul::Mlx: run the matrices that read the same input (q, k, v and gate; the MLP's
     /// gate and up; the drafter's q, k and v) as one dispatch where the small-batch kernel takes
     /// them (5-8 rows: a speculative verify, a drafter block). Default true; the same values.
@@ -489,7 +490,7 @@ impl Muse {
             matmul: Matmul::Mlx,
             use_qmm: true,
             prefill: Prefill::F32,
-            qmm_tile: crate::mlx::QmmTile::T64x64,
+            qmm_tile: crate::mlx::TileChoice::ByRows,
             fuse_qkvg: true,
             sbmm_f16_params: true,
             qmv16: true,
@@ -678,7 +679,7 @@ impl Muse {
                 let (nx, ny) = (t * w.k, t * w.n);
                 b.threads(&self.kn.to16, &[x, sc.0.arg(), Arg::u32(nx as u32)], [nx, 1, 1], [256, 1, 1]);
                 let (s16, b16) = &w.mlx16;
-                self.kn.mlx.encode16_tiled(b, codes, s16.arg(), b16.arg(), sc.0.arg(), sc.1.arg(), w.n, w.k, t, self.qmm_tile);
+                self.kn.mlx.encode16_tiled(b, codes, s16.arg(), b16.arg(), sc.0.arg(), sc.1.arg(), w.n, w.k, t, self.qmm_tile.tile(t));
                 b.threads(&self.kn.from16, &[sc.1.arg(), y, Arg::u32(ny as u32)], [ny, 1, 1], [256, 1, 1]);
             } else if self.qmv16 && t <= 4 && crate::qmv16::Qmv16::supports(w.n, w.k) {
                 // MLX's qmv (below, tiles = false), from the half parameters

@@ -2,7 +2,7 @@
 //! (tiles with matrix units), with N not a multiple of qmm's 64-row tile and T around its 32.
 
 use mtl::{f16, Arg, Gpu};
-use muse::mlx::{scales_and_biases, MlxMatmul, QmmTile};
+use muse::mlx::{scales_and_biases, MlxMatmul, QmmTile, TileChoice, BY_ROWS};
 use muse::qmv16::Qmv16;
 use muse::smallbatch::SmallBatch;
 use muse::{kernel_defines, QMM, SRC};
@@ -404,8 +404,10 @@ fn qmv_from_half_parameters_gives_the_float32_tables_bits() {
 /// fragments for each 8 of K in turn; the tile only changes how many fragments a SIMD group holds
 /// and in what order it visits them. Rows past M and N are zero in both and never stored. With N
 /// a multiple of 64, of 32 only, and of neither (the unaligned kernels), M a multiple of 64 and
-/// not, under one tile and over several, K a multiple of the group. 32 x 32 itself against the CPU
-/// on every 7th row.
+/// not, under one tile and over several, K a multiple of the group. M from 17, the fewest rows
+/// Muse sends qmm_t, with the small row counts where mlx::BY_ROWS's tiles differ in padding: under
+/// one tile of either height (17, 24), over two of 32 rows and under one of 64 (33, 37), just past
+/// one of 64 (65); up to a 512-row chunk. 32 x 32 itself against the CPU on every 7th row.
 #[test]
 fn larger_qmm_tiles_give_the_32x32_bits() {
     let gpu = Gpu::new().unwrap();
@@ -430,7 +432,7 @@ fn larger_qmm_tiles_give_the_32x32_bits() {
             })
             .collect();
         let (cb, sb, bb) = (gpu.buffer(&codes), gpu.buffer(&sh), gpu.buffer(&bh));
-        for t in [37usize, 100, 512] {
+        for t in [17usize, 24, 33, 37, 65, 100, 512] {
             let x: Vec<f16> = (0..t * k).map(|_| f16::from_f32(r.f())).collect();
             let xb = gpu.buffer(&x);
             let ys: Vec<_> = QmmTile::ALL.iter().map(|_| gpu.zeros::<f16>(t * n)).collect();
@@ -466,4 +468,25 @@ fn larger_qmm_tiles_give_the_32x32_bits() {
     assert_eq!(QmmTile::ALL.map(|t| QmmTile::parse(t.name())), QmmTile::ALL.map(Some));
     assert_eq!(QmmTile::parse("64x128"), None);
     assert_eq!(QmmTile::default(), QmmTile::T32x32);
+}
+
+/// TileChoice: "rows" or a tile's name, as Display writes them; ByRows takes mlx::BY_ROWS's entry
+/// for t's 32-row block (QmmTile::for_rows), the last past 512 rows; Fixed the same tile at every
+/// t. No GPU.
+#[test]
+fn tile_choice_by_rows() {
+    assert_eq!(TileChoice::parse("rows"), Some(TileChoice::ByRows));
+    assert_eq!(TileChoice::parse("64x64"), Some(TileChoice::Fixed(QmmTile::T64x64)));
+    assert_eq!(TileChoice::parse("auto"), None);
+    for t in 1..=600usize {
+        let want = BY_ROWS[((t - 1) / 32).min(15)];
+        assert_eq!(TileChoice::ByRows.tile(t), want, "{t} rows");
+        assert_eq!(QmmTile::for_rows(t), want, "{t} rows");
+        for x in QmmTile::ALL {
+            assert_eq!(TileChoice::Fixed(x).tile(t), x, "{x}, {t} rows");
+        }
+    }
+    for c in std::iter::once(TileChoice::ByRows).chain(QmmTile::ALL.map(TileChoice::Fixed)) {
+        assert_eq!(TileChoice::parse(&c.to_string()), Some(c));
+    }
 }
