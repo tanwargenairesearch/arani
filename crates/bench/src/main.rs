@@ -4,12 +4,12 @@
 //!     arani-bench replay [options] [--recall] a scripted session growing to --context tokens
 //!     arani-bench requests --file F.jsonl     recorded request bodies, sent as they are
 //!
-//! options: --url http://127.0.0.1:8080/v1   --model muse   --api-key-env VAR   --repo DIR
+//! options: --url http://127.0.0.1:8080/v1   --model muse   --api-key-env VAR   --repo DIR (e.g. ., default ../engine)
 //!          --context N (replay, default 32768)   --decode-tokens 16   --file-chars 12000
 //!          --max-steps 15   --max-tokens 3072   --reasoning-effort medium   --temperature 0
 //!          --only repo,stats,lru   --python PATH (default: python3's)   --no-session   --quiet   --json FILE
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use arani_bench::client::Client;
@@ -24,7 +24,9 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     let (mut url, mut model, mut key_env) = ("http://127.0.0.1:8080/v1".to_string(), "muse".to_string(), None::<String>);
-    let mut repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../engine"));
+    // the default: the Python engine's repository, beside this checkout (the built-in tasks are about it)
+    let mut repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("engine");
+    let mut repo_given = false;
     let mut ro = ReplayOpts { context: 32768, decode_tokens: 16, file_chars: 12000, recall: false };
     let mut to = TaskOpts { max_steps: 15, max_tokens: 3072, python: arani_bench::workspace::find_python(), verbose: true, only: vec![] };
     let (mut effort, mut temperature, mut sessions, mut out) = ("medium".to_string(), 0.0f64, true, None::<PathBuf>);
@@ -35,7 +37,10 @@ fn main() -> Result<()> {
             "--url" => url = val()?,
             "--model" => model = val()?,
             "--api-key-env" => key_env = Some(val()?),
-            "--repo" => repo = PathBuf::from(val()?),
+            "--repo" => {
+                repo = PathBuf::from(val()?);
+                repo_given = true;
+            }
             "--context" => ro.context = val()?.parse()?,
             "--decode-tokens" => ro.decode_tokens = val()?.parse()?,
             "--file-chars" => ro.file_chars = val()?.parse()?,
@@ -70,7 +75,15 @@ fn main() -> Result<()> {
     client.sessions = sessions;
     client.extra.insert("temperature".into(), json!(temperature));
     client.extra.insert("reasoning_effort".into(), json!(effort));
-    let repo = repo.canonicalize().with_context(|| format!("--repo {}", repo.display()))?;
+    let repo = match repo.canonicalize() {
+        Ok(r) => r,
+        Err(e) if !repo_given => bail!(
+            "{mode} reads a repository, and the default, the Python engine's beside this checkout ({}), isn't there ({e}): \
+             give one with --repo DIR, e.g. --repo . for this checkout",
+            repo.display()
+        ),
+        Err(e) => bail!("--repo {}: {e}", repo.display()),
+    };
     let mut result = if mode == "replay" { replay(&client, &repo, &ro)? } else { tasks(&client, &repo, &to)? };
     result["reasoning_effort"] = json!(effort);
     result["temperature"] = json!(temperature);

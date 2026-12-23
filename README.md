@@ -116,8 +116,8 @@ LM Studio, with `--url` and `--model`). `tasks` and `replay` work on a repositor
 published, so on another repository use `replay` or `requests`:
 
 ```bash
-cargo run --release -p arani-bench -- tasks --json tasks.json
-cargo run --release -p arani-bench -- replay --context 131072 --recall --json replay.json
+cargo run --release -p arani-bench -- replay --repo . --context 131072 --recall --json replay.json
+cargo run --release -p arani-bench -- tasks --repo ../engine --json tasks.json   # the Python engine's repository
 ```
 
 There's no offline Metal compiler without Xcode, so kernels are compiled from source when the
